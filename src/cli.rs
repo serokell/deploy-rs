@@ -651,7 +651,9 @@ async fn run_deploy(
             }
             if ![node_name, profile_name].iter().all(|name| {
                 !name.is_empty()
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
             }) {
                 return Err(RunDeployError::RemoteEvalSelector);
             }
@@ -717,33 +719,107 @@ async fn run_deploy(
         print_deployment(&parts[..])?;
     }
 
-    let data_iter = || {
-        parts
-            .iter()
-            .enumerate()
-            .map(|(index, (deploy_flake, deploy_data, deploy_defs))| {
-                (
-                    index,
-                    deploy::push::PushProfileData {
-                        supports_flakes,
-                        check_sigs,
-                        repo: deploy_flake.repo.to_string(),
-                        deploy_data: deploy_data.clone(),
-                        deploy_defs: deploy_defs.clone(),
-                        keep_result,
-                        result_path: result_path.map(str::to_string),
-                        extra_build_args: extra_build_args.to_vec(),
-                    },
-                )
-            })
-    };
+    let mut build_data: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, (deploy_flake, deploy_data, deploy_defs))| {
+            (
+                index,
+                deploy::push::PushProfileData {
+                    supports_flakes,
+                    check_sigs,
+                    repo: deploy_flake.repo.to_string(),
+                    deploy_data: deploy_data.clone(),
+                    deploy_defs: deploy_defs.clone(),
+                    keep_result,
+                    result_path: result_path.map(str::to_string),
+                    extra_build_args: extra_build_args.to_vec(),
+                    remote_root: None,
+                },
+            )
+        })
+        .collect();
 
-    let (remote_builds, local_builds): (Vec<_>, Vec<_>) = data_iter().partition(|(_, data)| {
-        data.deploy_data
-            .merged_settings
-            .remote_build
-            .unwrap_or_default()
-    });
+    // Track reservations outside the build tasks so partial successes and build
+    // errors cannot drop the information needed to release their roots.
+    let mut retained_roots = Vec::new();
+    let result = async {
+        for (_, data) in &mut build_data {
+            if data.deploy_data.merged_settings.remote_eval == Some(true) {
+                data.remote_root = Some(
+                    deploy::push::RemoteEvalRoot::reserve(data)
+                        .await
+                        .map_err(|err| {
+                            RunDeployError::BuildProfile(
+                                data.deploy_data.profile_name.clone(),
+                                data.deploy_data.node_name.clone(),
+                                err,
+                            )
+                        })?,
+                );
+            }
+        }
+        build_and_activate(
+            &parts,
+            &build_data,
+            &mut retained_roots,
+            dry_activate,
+            boot,
+            test,
+            rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true),
+            no_progress,
+            demarcate_output,
+            mp,
+        )
+        .await
+    }
+    .await;
+
+    for (index, data) in &build_data {
+        if let Some(root) = &data.remote_root {
+            if retained_roots.contains(index) {
+                warn!(
+                    "Retaining remote evaluation GC root {} on node {} because SSH did not confirm the remote command exited",
+                    root.directory(), data.deploy_data.node_name,
+                );
+            } else if let Err(err) = root.release(data).await {
+                warn!(
+                    "Failed to release remote evaluation GC root {} on node {}: {}",
+                    root.directory(),
+                    data.deploy_data.node_name,
+                    err,
+                );
+            }
+        }
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_and_activate(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+    build_data: &[(usize, deploy::push::PushProfileData)],
+    retained_roots: &mut Vec<usize>,
+    dry_activate: bool,
+    boot: bool,
+    test: bool,
+    rollback_succeeded: bool,
+    no_progress: bool,
+    demarcate_output: bool,
+    mp: MultiProgress,
+) -> Result<(), RunDeployError> {
+    let (remote_builds, local_builds): (Vec<_>, Vec<_>) =
+        build_data.iter().cloned().partition(|(_, data)| {
+            data.deploy_data
+                .merged_settings
+                .remote_build
+                .unwrap_or_default()
+        });
 
     // the grouping by host will retain each hosts ordering by profiles_order since the fold is synchronous
     let remote_build_map: HashMap<_, Vec<_>> =
@@ -957,7 +1033,7 @@ async fn run_deploy(
     // In case of an error, rollback any previoulsy made deployment.
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
-    let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs, &str)> = vec![];
+    let mut succeeded: Vec<(usize, &deploy::DeployData, &deploy::DeployDefs, &str)> = Vec::new();
     for (index, (_, deploy_data, deploy_defs)) in parts.iter().enumerate() {
         let closure = closures
             .get(&index)
@@ -973,31 +1049,48 @@ async fn run_deploy(
         )
         .await
         {
+            use deploy::deploy::DeployProfileError;
+            match &e {
+                DeployProfileError::SSHWait(_) => retained_roots.push(index),
+                DeployProfileError::SSHActivate(err)
+                    if !matches!(err, command::CommandError::ExitStatus(status, _)
+                        if status.code().is_some_and(|code| code != 255)) =>
+                {
+                    retained_roots.push(index);
+                }
+                _ => {}
+            }
             error!("{}", e);
             if dry_activate {
                 info!("dry run, not rolling back");
             }
-            if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
+            if rollback_succeeded {
                 info!("Revoking previous deploys");
                 // revoking all previous deploys
                 // (adheres to profile configuration if not set explicitely by
                 //  the command line)
-                for (deploy_data, deploy_defs, prev_closure) in &succeeded {
+                for &(previous_index, deploy_data, deploy_defs, prev_closure) in &succeeded {
                     if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        deploy::deploy::revoke(
+                        let result = deploy::deploy::revoke(
                             deploy_data,
                             deploy_defs,
                             prev_closure,
                             demarcate_output,
                         )
-                        .await
-                        .map_err(|e| {
-                            RunDeployError::RevokeProfile(
+                        .await;
+                        if let Err(err) = result {
+                            if matches!(&err, deploy::deploy::RevokeProfileError::SSHRevoke(ssh_err)
+                                if !matches!(ssh_err, command::CommandError::ExitStatus(status, _)
+                                    if status.code().is_some_and(|code| code != 255)))
+                            {
+                                retained_roots.push(previous_index);
+                            }
+                            return Err(RunDeployError::RevokeProfile(
                                 deploy_data.profile_name.to_string(),
                                 deploy_data.node_name.to_string(),
-                                e,
-                            )
-                        })?;
+                                err,
+                            ));
+                        }
                     }
                 }
                 return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
@@ -1008,7 +1101,7 @@ async fn run_deploy(
                 e,
             ));
         }
-        succeeded.push((deploy_data, deploy_defs, closure.as_str()))
+        succeeded.push((index, deploy_data, deploy_defs, closure.as_str()));
     }
 
     Ok(())

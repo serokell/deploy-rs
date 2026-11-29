@@ -107,6 +107,12 @@ pub enum PushProfileError {
     InvalidRemoteStorePath(String),
     #[error("Profile has no path")]
     MissingPath,
+    #[error("SSH command to manage a remote evaluation GC root failed: {0}")]
+    RemoteRootCommand(command::CommandError<BuildError>),
+    #[error("Target returned an invalid remote evaluation GC root directory: {0:?}")]
+    InvalidRemoteRoot(String),
+    #[error("No GC root directory was reserved for remote evaluation")]
+    MissingRemoteRoot,
 }
 
 #[derive(Clone)]
@@ -119,6 +125,7 @@ pub struct PushProfileData {
     pub keep_result: bool,
     pub result_path: Option<String>,
     pub extra_build_args: Vec<String>,
+    pub(crate) remote_root: Option<RemoteEvalRoot>,
 }
 
 pub async fn build_profile_locally(
@@ -569,13 +576,76 @@ pub(crate) fn is_pinned_github_flake(repo: &str) -> bool {
         && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-async fn evaluate_and_build_remotely(data: &PushProfileData) -> Result<String, PushProfileError> {
+const REMOTE_ROOT_PREFIX: &str = "/tmp/deploy-rs-root.";
+
+#[derive(Clone)]
+pub(crate) struct RemoteEvalRoot(String);
+
+impl RemoteEvalRoot {
+    pub(crate) fn directory(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) async fn reserve(data: &PushProfileData) -> Result<Self, PushProfileError> {
+        let output = command::Command::new(remote_eval_ssh(
+            data,
+            format!("mktemp -d {REMOTE_ROOT_PREFIX}XXXXXXXXXX"),
+        ))
+        .run()
+        .await
+        .map_err(PushProfileError::RemoteRootCommand)?;
+        let directory = std::str::from_utf8(&output.stdout)
+            .map_err(PushProfileError::BuildStdoutUtf8)?
+            .trim()
+            .to_owned();
+        if directory
+            .strip_prefix(REMOTE_ROOT_PREFIX)
+            .is_some_and(|suffix| {
+                suffix.len() == 10 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+        {
+            Ok(Self(directory))
+        } else {
+            Err(PushProfileError::InvalidRemoteRoot(directory))
+        }
+    }
+
+    pub(crate) async fn release(&self, data: &PushProfileData) -> Result<(), PushProfileError> {
+        let directory = &self.0;
+        command::Command::new(remote_eval_ssh(
+            data,
+            format!("test ! -L {directory} && rm -f -- {directory}/result && rmdir -- {directory}"),
+        ))
+        .run()
+        .await
+        .map_err(PushProfileError::RemoteRootCommand)?;
+        Ok(())
+    }
+}
+
+fn remote_eval_ssh(data: &PushProfileData, remote_command: String) -> Command {
     let deploy = &data.deploy_data;
     let hostname = deploy
         .cmd_overrides
         .hostname
         .as_deref()
         .unwrap_or(&deploy.node.node_settings.hostname);
+    let mut ssh = Command::new("ssh");
+    ssh.arg("-T")
+        .args(&deploy.merged_settings.ssh_opts)
+        .arg("--")
+        .arg(format!("{}@{}", data.deploy_defs.ssh_user, hostname))
+        .arg(remote_command)
+        .stdin(Stdio::null());
+    ssh
+}
+
+async fn evaluate_and_build_remotely(data: &PushProfileData) -> Result<String, PushProfileError> {
+    let deploy = &data.deploy_data;
+    let root = data
+        .remote_root
+        .as_ref()
+        .ok_or(PushProfileError::MissingRemoteRoot)?;
 
     let expression = format!(
         "(builtins.getFlake {}).deploy.nodes.{}.profiles.{}.path.out",
@@ -583,8 +653,9 @@ async fn evaluate_and_build_remotely(data: &PushProfileData) -> Result<String, P
         super::cli::nix_string(&deploy.node_name),
         super::cli::nix_string(&deploy.profile_name),
     );
-    let mut remote_command = String::from(
-        "nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --no-update-lock-file"
+    let mut remote_command = format!(
+        "nix --extra-experimental-features 'nix-command flakes' build --out-link {}/result --print-out-paths --no-update-lock-file",
+        root.0,
     );
     if deploy.progressbar.is_some() {
         remote_command.push_str(" --log-format internal-json");
@@ -596,14 +667,7 @@ async fn evaluate_and_build_remotely(data: &PushProfileData) -> Result<String, P
         expression.replace('\'', "'\"'\"'")
     ));
 
-    let mut ssh = Command::new("ssh");
-    ssh.arg("-T")
-        .args(&deploy.merged_settings.ssh_opts)
-        .arg("--")
-        .arg(format!("{}@{}", data.deploy_defs.ssh_user, hostname))
-        .arg(remote_command)
-        .stdin(Stdio::null());
-    let path = run_remote_build_command(data, ssh).await?;
+    let path = run_remote_build_command(data, remote_eval_ssh(data, remote_command)).await?;
     if !valid_remote_store_path(&path) {
         return Err(PushProfileError::InvalidRemoteStorePath(path));
     }

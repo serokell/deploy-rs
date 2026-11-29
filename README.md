@@ -269,6 +269,8 @@ The controller evaluates deployment metadata. The target evaluates and builds th
 
 Use a GitHub flake reference with a full 40-character commit SHA and locked inputs that both machines can access. Use `--skip-checks` because flake checks can force profile derivations on the controller. Remote evaluation does not support local flakes, non-flake deployments, extra Nix arguments after `--`, or result links. Local flake support is deferred until archive transfer and lock identity are verified.
 
+The build creates a temporary GC root on the target as `sshUser`. deploy-rs releases it after activation or rollback, or after a build failure prevents activation. If the controller is interrupted, cleanup fails, or SSH cannot confirm that activation or rollback exited, a root may remain under `/tmp/deploy-rs-root.*`. Remove the specific abandoned directory's `result` link only after its deployment has stopped.
+
 ## About Serokell
 
 deploy-rs is maintained and funded with ❤️ by [Serokell](https://serokell.io/).

@@ -9,7 +9,10 @@ REAL_NIX=$(command -v nix)
 export PIN=github:example/deploy/0123456789abcdef0123456789abcdef01234567
 export STORE=/nix/store/00000000000000000000000000000000
 export EVENTS="$PWD/events"
-mkdir -p mock-bin
+export ROOTS="$PWD/roots"
+export LOCAL_CLOSURE="$PWD/local-closure"
+mkdir -p mock-bin "$ROOTS" "$LOCAL_CLOSURE"
+touch "$LOCAL_CLOSURE/deploy-rs-activate" "$LOCAL_CLOSURE/activate-rs"
 
 {
     printf '#!%s\n' "$BASH"
@@ -18,10 +21,10 @@ set -euo pipefail
 
 case ${1:-} in
     eval)
-        if [[ $* == *builtins.getFlake* ]]; then
+        if [[ $2 == --json ]]; then
             [[ $4 == --expr && $5 == "(builtins.getFlake \"$PIN\").deploy" ]]
             shift 5
-            exec "$REAL_NIX" eval --store dummy:// --json --expr '
+            exec "$REAL_NIX" eval --offline --store dummy:// --json --expr '
               {
                 remoteEval = true;
                 nodes.node = {
@@ -29,7 +32,7 @@ case ${1:-} in
                   sshUser = "builder";
                   user = "owner";
                   sshOpts = [ "-p" "2222" ];
-                  profilesOrder = [ "local" "remote" ];
+                  profilesOrder = [ "local" "remote" "later" ];
                   profiles = {
                     local = {
                       remoteEval = false;
@@ -37,28 +40,41 @@ case ${1:-} in
                       drvPath = "/nix/store/00000000000000000000000000000000-local.drv";
                     };
                     remote.path = throw "controller forced remote path";
+                    later.path = throw "controller forced later path";
                   };
                 };
               }
             ' "$@"
         fi
-        exec "$REAL_NIX" --store dummy:// "$@"
+        exec "$REAL_NIX" --offline --store dummy:// "$@"
         ;;
-    path-info) printf '%s\n' "$2" ;;
-    build) printf '%s\n' "$STORE-local" ;;
+    --experimental-features)
+        [[ $# == 4 && $2 == nix-command && $3 == path-info ]]
+        printf '%s\n' "$4"
+        ;;
+    build) printf '%s\n' "$LOCAL_CLOSURE" ;;
     copy) echo pushed-local >>"$EVENTS" ;;
     --extra-experimental-features)
         [[ ${REMOTE_SHELL:-} == yes && $2 == 'nix-command flakes' ]]
         shift 2
-        [[ $# == 6 && $1 == build && $2 == --no-link && $3 == --print-out-paths ]]
-        [[ $4 == --no-update-lock-file && $5 == --expr ]]
-        [[ $6 == "(builtins.getFlake \"$PIN\").deploy.nodes.\"node\".profiles.\"remote\".path.out" ]]
-        echo built-remote >>"$EVENTS"
-        if [[ ${FAIL_BUILD:-} == yes ]]; then
+        [[ $# == 7 && $1 == build && $2 == --out-link && $4 == --print-out-paths ]]
+        [[ $5 == --no-update-lock-file && $6 == --expr ]]
+        [[ $3 =~ ^/tmp/deploy-rs-root\.([0-9]{10})/result$ ]]
+        reservation="$ROOTS/${BASH_REMATCH[1]}"
+        test -d "$reservation"
+        case $7 in
+            "(builtins.getFlake \"$PIN\").deploy.nodes.\"node\".profiles.\"remote\".path.out") profile=remote ;;
+            "(builtins.getFlake \"$PIN\").deploy.nodes.\"node\".profiles.\"later\".path.out") profile=later ;;
+            *) exit 96 ;;
+        esac
+        if [[ $profile == later && ${FAIL_BUILD:-} == yes ]]; then
+            grep -qx built-remote "$EVENTS"
             echo "intentional remote build failure" >&2
             exit 1
         fi
-        printf '%s\n' "$STORE-remote"
+        touch "$reservation/$profile"
+        echo "built-$profile" >>"$EVENTS"
+        printf '%s\n' "$STORE-$profile"
         ;;
     *) echo "Unexpected nix invocation: $*" >&2; exit 98 ;;
 esac
@@ -72,37 +88,93 @@ set -euo pipefail
 
 if [[ $1 == -T ]]; then
     [[ $# == 6 && $2 == -p && $3 == 2222 && $4 == -- && $5 == builder@target ]]
-    REMOTE_SHELL=yes bash -c "$6"
+    if [[ $6 == "mktemp -d /tmp/deploy-rs-root.XXXXXXXXXX" ]]; then
+        id=$(printf '%010d' "$(grep -c '^reserve-' "$EVENTS" || true)")
+        mkdir "$ROOTS/$id"
+        echo "reserve-$id" >>"$EVENTS"
+        printf '/tmp/deploy-rs-root.%s\n' "$id"
+    elif [[ $6 =~ ^test\ !\ -L\ /tmp/deploy-rs-root\.([0-9]{10})\  ]]; then
+        id=${BASH_REMATCH[1]}
+        [[ $6 == "test ! -L /tmp/deploy-rs-root.$id && rm -f -- /tmp/deploy-rs-root.$id/result && rmdir -- /tmp/deploy-rs-root.$id" ]]
+        rm -f -- "$ROOTS/$id/remote" "$ROOTS/$id/later"
+        rmdir -- "$ROOTS/$id"
+        echo "release-$id" >>"$EVENTS"
+    else
+        REMOTE_SHELL=yes bash -c "$6"
+    fi
 else
     [[ $# == 4 && $1 == builder@target && $2 == -p && $3 == 2222 ]]
-    [[ $4 == "sudo -u owner "* && $4 == *" --dry-activate"* ]]
+    [[ $4 == "sudo -u owner "* ]]
     grep -qx pushed-local "$EVENTS"
     grep -qx built-remote "$EVENTS"
-    case $4 in
-        *"$STORE-local/activate-rs"*) echo activate-local >>"$EVENTS" ;;
-        *"$STORE-remote/activate-rs"*) echo activate-remote >>"$EVENTS" ;;
-        *) exit 97 ;;
-    esac
+    grep -qx built-later "$EVENTS"
+    test -f "$ROOTS/0000000000/remote"
+    test -f "$ROOTS/0000000001/later"
+    if [[ $4 == *" revoke "* ]]; then
+        case $4 in
+            *"$LOCAL_CLOSURE/activate-rs"*) echo revoke-local >>"$EVENTS" ;;
+            *"$STORE-remote/activate-rs"*) echo revoke-remote >>"$EVENTS" ;;
+            *) exit 97 ;;
+        esac
+    else
+        [[ $4 == *" activate "* ]]
+        case $4 in
+            *"$LOCAL_CLOSURE/activate-rs"*) echo activate-local >>"$EVENTS" ;;
+            *"$STORE-remote/activate-rs"*) echo activate-remote >>"$EVENTS" ;;
+            *"$STORE-later/activate-rs"*)
+                echo activate-later >>"$EVENTS"
+                exit "${ACTIVATION_STATUS:-0}"
+                ;;
+            *) exit 97 ;;
+        esac
+    fi
 fi
 MOCK
 } >mock-bin/ssh
 chmod +x mock-bin/nix mock-bin/ssh
 export PATH="$PWD/mock-bin:$PATH"
 
+: >"$EVENTS"
 if FAIL_BUILD=yes deploy --dry-activate --skip-checks --no-progress "$PIN#node" >fail.log 2>&1; then
     echo "Expected the remote build to fail" >&2
     exit 1
 fi
 grep 'intentional remote build failure' fail.log
-grep 'Failed to build profile remote on node node' fail.log
+grep 'Failed to build profile later on node node' fail.log
 if grep -q '^activate-' "$EVENTS"; then
     echo "Activation ran before a successful build" >&2
     exit 1
 fi
+diff -u <(printf 'release-0000000000\nrelease-0000000001\n') <(grep '^release-' "$EVENTS")
+test -z "$(ls -A "$ROOTS")"
 
 : >"$EVENTS"
 deploy --dry-activate --skip-checks --no-progress "$PIN#node"
-diff -u <(printf 'activate-local\nactivate-remote\n') <(grep '^activate-' "$EVENTS")
+diff -u <(printf 'activate-local\nactivate-remote\nactivate-later\nrelease-0000000000\nrelease-0000000001\n') \
+    <(grep -E '^(activate|release)-' "$EVENTS")
+test -z "$(ls -A "$ROOTS")"
+
+: >"$EVENTS"
+if ACTIVATION_STATUS=1 deploy --magic-rollback false --skip-checks --no-progress "$PIN#node" >rollback.log 2>&1; then
+    echo "Expected the last activation to fail" >&2
+    exit 1
+fi
+grep 'rolled back to previous generation' rollback.log
+diff -u <(printf 'activate-local\nactivate-remote\nactivate-later\nrevoke-local\nrevoke-remote\nrelease-0000000000\nrelease-0000000001\n') \
+    <(grep -E '^(activate|revoke|release)-' "$EVENTS")
+test -z "$(ls -A "$ROOTS")"
+
+# An SSH transport failure leaves the affected root for inspection.
+: >"$EVENTS"
+if ACTIVATION_STATUS=255 deploy --dry-activate --skip-checks --no-progress "$PIN#node" >disconnect.log 2>&1; then
+    echo "Expected the SSH connection to fail" >&2
+    exit 1
+fi
+grep 'Retaining remote evaluation GC root /tmp/deploy-rs-root.0000000001' disconnect.log
+diff -u <(printf 'release-0000000000\n') <(grep '^release-' "$EVENTS")
+test -f "$ROOTS/0000000001/later"
+rm -- "$ROOTS/0000000001/later"
+rmdir -- "$ROOTS/0000000001"
 
 : >"$EVENTS"
 if deploy --dry-activate --no-progress "$PIN#node" >checks.log 2>&1; then
