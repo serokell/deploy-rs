@@ -810,7 +810,7 @@ pub async fn push_profile(data: &PushProfileData, closure: &str) -> Result<(), P
 
         copy_command
             .arg("--to")
-            .arg(format!("ssh://{}@{}", data.deploy_defs.ssh_user, hostname))
+            .arg(format!("ssh-ng://{}@{}", data.deploy_defs.ssh_user, hostname))
             .arg(closure)
             .env("NIX_SSHOPTS", ssh_opts_str);
 
