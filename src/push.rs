@@ -811,8 +811,8 @@ pub async fn push_profile(data: &PushProfileData, closure: &str) -> Result<(), P
         };
 
         let ssh_url = match &data.deploy_defs.ssh_user {
-            Some(ssh_user) => format!("ssh://{}@{}", ssh_user, hostname),
-            None => format!("ssh://{}", hostname),
+            Some(ssh_user) => format!("ssh-ng://{}@{}", ssh_user, hostname),
+            None => format!("ssh-ng://{}", hostname),
         };
         copy_command
             .arg("--to")
