@@ -23,6 +23,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   take it. `init_logger`, `deploy_profile`, and `revoke` keep their 1.0.0
   signatures and print emoji as before. (#360)
 
+### Fixed
+
+- Fixed auto rollback after a failed activation when magic rollback is enabled.
+  Since 1.0.0, `deploy` returned before the rollback finished. Closing its SSH
+  session could then stop the rollback. The target stayed on the failed
+  generation while `deploy` reported that it had rolled back. (#411)
+
 ## [1.0.0] - 2026-10-19
 
 ### Added
