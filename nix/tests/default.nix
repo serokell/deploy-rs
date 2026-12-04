@@ -288,4 +288,24 @@ in {
           assert emoji not in deploy_output, deploy_output
     '';
   };
+  rollback-after-failed-activation = mkTest {
+    name = "rollback-after-failed-activation";
+    deploySteps = ''
+      import time
+
+      client.succeed("deploy -s .#rollback-good -- --offline 2>&1")
+      server.succeed("grep -qx good /tmp/rollback-test-generation")
+
+      start = time.time()
+      deploy_output = client.fail("deploy -s .#rollback-bad --activation-timeout 60 -- --offline 2>&1")
+      elapsed = time.time() - start
+
+      assert "ROLLBACK_BAD_MARKER" in deploy_output, deploy_output
+      assert elapsed < 30, f"deploy took {elapsed}s, expected it to return before the activation timeout"
+
+      generations = server.succeed("nix-env -p /nix/var/nix/profiles/per-user/root/rollback --list-generations")
+      assert len(generations.splitlines()) == 1, generations
+      server.succeed("grep -qx good /tmp/rollback-test-generation")
+    '';
+  };
 }

@@ -353,6 +353,26 @@ async fn create_activation_cancel(temp_path: &Path, closure: &str) {
     }
 }
 
+// The cancel file lets the client exit, and that can kill a rollback still in
+// progress. Create it after the rollback, even when the rollback fails.
+async fn roll_back_then_cancel(
+    roll_back: bool,
+    signal_cancellation: bool,
+    profile_path: &str,
+    temp_path: &Path,
+    closure: &str,
+) -> Result<(), DeactivateError> {
+    let rollback = if roll_back {
+        deactivate(profile_path).await
+    } else {
+        Ok(())
+    };
+    if signal_cancellation {
+        create_activation_cancel(temp_path, closure).await;
+    }
+    rollback
+}
+
 async fn remove_activation_cancel(temp_path: &Path, closure: &str) {
     let cancel_path = deploy::make_cancel_path(temp_path, closure);
 
@@ -684,12 +704,14 @@ pub async fn activate(
         match nix_env_set_exit_status.code() {
             Some(0) => (),
             _exit_code => {
-                if auto_rollback && !dry_activate {
-                    deactivate(&profile_path).await?;
-                }
-                if signal_cancellation {
-                    create_activation_cancel(&temp_path, &closure).await;
-                }
+                roll_back_then_cancel(
+                    auto_rollback && !dry_activate,
+                    signal_cancellation,
+                    &profile_path,
+                    &temp_path,
+                    &closure,
+                )
+                .await?;
                 return Err(ActivateError::SetProfile(
                     command::CommandError::ExitStatus(
                         nix_env_set_exit_status,
@@ -722,12 +744,14 @@ pub async fn activate(
     {
         Ok(x) => x,
         Err(e) => {
-            if auto_rollback && !dry_activate {
-                deactivate(&profile_path).await?;
-            }
-            if signal_cancellation {
-                create_activation_cancel(&temp_path, &closure).await;
-            }
+            roll_back_then_cancel(
+                auto_rollback && !dry_activate,
+                signal_cancellation,
+                &profile_path,
+                &temp_path,
+                &closure,
+            )
+            .await?;
             return Err(e);
         }
     };
@@ -736,12 +760,14 @@ pub async fn activate(
         match activate_status.code() {
             Some(0) => (),
             _exit_code => {
-                if auto_rollback {
-                    deactivate(&profile_path).await?;
-                }
-                if signal_cancellation {
-                    create_activation_cancel(&temp_path, &closure).await;
-                }
+                roll_back_then_cancel(
+                    auto_rollback,
+                    signal_cancellation,
+                    &profile_path,
+                    &temp_path,
+                    &closure,
+                )
+                .await?;
                 return Err(ActivateError::RunActivate(
                     command::CommandError::ExitStatus(
                         activate_status,

@@ -122,6 +122,35 @@
           in deploy-rs.lib.${system}.activate.custom activateProfile "$PROFILE/bin/activate";
         };
       };
+      rollback-good = {
+        hostname = "server";
+        sshUser = "root";
+        sshOpts = [
+          "-o" "UserKnownHostsFile=/dev/null"
+          "-o" "StrictHostKeyChecking=no"
+        ];
+        profiles.rollback.path = let
+          activateProfile = pkgs.writeShellScriptBin "activate" ''
+            sleep 5
+            echo good > /tmp/rollback-test-generation
+          '';
+        in deploy-rs.lib.${system}.activate.custom activateProfile "$PROFILE/bin/activate";
+      };
+      rollback-bad = {
+        hostname = "server";
+        sshUser = "root";
+        sshOpts = [
+          "-o" "UserKnownHostsFile=/dev/null"
+          "-o" "StrictHostKeyChecking=no"
+        ];
+        profiles.rollback.path = let
+          activateProfile = pkgs.writeShellScriptBin "activate" ''
+            echo bad > /tmp/rollback-test-generation
+            echo "ROLLBACK_BAD_MARKER" >&2
+            exit 1
+          '';
+        in deploy-rs.lib.${system}.activate.custom activateProfile "$PROFILE/bin/activate";
+      };
     };
   };
 }
