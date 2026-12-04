@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Since 1.0.0, `deploy` returned before the rollback finished. Closing its SSH
   session could then stop the rollback. The target stayed on the failed
   generation while `deploy` reported that it had rolled back. (#411)
+- A deployment that timed out waiting for confirmation no longer leaves its
+  canary file behind, which made later deployments of the same closure report
+  success while the host rolled back. (#415)
 
 ## [1.0.0] - 2026-10-19
 
