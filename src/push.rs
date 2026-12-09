@@ -103,6 +103,16 @@ pub enum PushProfileError {
     BuildStdoutEmpty,
     #[error("Nix build command printed multiple output paths, expected exactly one: {0}")]
     BuildStdoutMultiline(String),
+    #[error("Remote build returned an invalid Nix store path: {0:?}")]
+    InvalidRemoteStorePath(String),
+    #[error("Profile has no path")]
+    MissingPath,
+    #[error("SSH command to manage a remote evaluation GC root failed: {0}")]
+    RemoteRootCommand(command::CommandError<BuildError>),
+    #[error("Target returned an invalid remote evaluation GC root directory: {0:?}")]
+    InvalidRemoteRoot(String),
+    #[error("No GC root directory was reserved for remote evaluation")]
+    MissingRemoteRoot,
 }
 
 #[derive(Clone)]
@@ -115,6 +125,7 @@ pub struct PushProfileData {
     pub keep_result: bool,
     pub result_path: Option<String>,
     pub extra_build_args: Vec<String>,
+    pub(crate) remote_root: Option<RemoteEvalRoot>,
 }
 
 pub async fn build_profile_locally(
@@ -189,7 +200,7 @@ pub async fn build_profile_locally(
                 .map(|_| buf)
         });
 
-        update_pb_with_child_output(pb, &mut child).await;
+        let _ = update_pb_with_child_output(pb, &mut child).await;
 
         let status = child
             .wait()
@@ -432,7 +443,11 @@ impl NixProgress {
     }
 }
 
-async fn update_pb_with_child_output(pb: &ProgressBar, child: &mut Child) {
+/// Drains the child's piped output into `pb`. Returns the last plain
+/// (non-`@nix`) line seen, so callers can surface it above the progress bar
+/// on failure instead of leaving only a bare exit status (e.g. an SSH error
+/// hidden behind `Build exited with status 255`).
+async fn update_pb_with_child_output(pb: &ProgressBar, child: &mut Child) -> Option<String> {
     // Only follow the streams that were actually piped. Some callers null out
     // stdout (e.g. local builds, where nix prints the store path there), so we
     // must not assume both handles are present.
@@ -450,10 +465,11 @@ async fn update_pb_with_child_output(pb: &ProgressBar, child: &mut Child) {
             as std::pin::Pin<Box<dyn tokio_stream::Stream<Item = _> + Send>>,
         (Some(out), None) => Box::pin(out),
         (None, Some(err)) => Box::pin(err),
-        (None, None) => return,
+        (None, None) => return None,
     };
 
     let mut progress = NixProgress::default();
+    let mut last_plain_line: Option<String> = None;
     while let Some(line) = merged.next().await {
         let line = line.expect("expected a valid line");
         // Structured `@nix` events feed the aggregate counters; anything else
@@ -465,9 +481,11 @@ async fn update_pb_with_child_output(pb: &ProgressBar, child: &mut Child) {
             }
             pb.set_message(progress.message());
         } else if !line.is_empty() {
-            pb.set_message(line);
+            pb.set_message(line.clone());
+            last_plain_line = Some(line);
         }
     }
+    last_plain_line
 }
 
 pub async fn build_profile_remotely(
@@ -510,7 +528,7 @@ pub async fn build_profile_remotely(
                 .spawn()
                 .expect("failed to spawn nix copy command");
 
-            update_pb_with_child_output(pb, &mut child).await;
+            let _ = update_pb_with_child_output(pb, &mut child).await;
 
             child
                 .wait()
@@ -531,28 +549,200 @@ pub async fn build_profile_remotely(
         a => return Err(PushProfileError::CopyExit(a)),
     };
 
-    let build_output = {
-        let mut build_command = Command::new("nix");
-        build_command
-            .arg("build")
-            .arg(derivation_name)
-            .arg("--eval-store")
-            .arg("auto")
-            .arg("--store")
-            .arg(&store_address)
-            .arg("--print-out-paths")
-            .args(data.extra_build_args.clone())
-            .env("NIX_SSHOPTS", ssh_opts_str.clone());
+    let mut build_command = Command::new("nix");
+    build_command
+        .arg("build")
+        .arg(derivation_name)
+        .args(["--eval-store", "auto", "--store"])
+        .arg(&store_address)
+        .arg("--print-out-paths")
+        .args(&data.extra_build_args)
+        .env("NIX_SSHOPTS", ssh_opts_str);
+    if data.deploy_data.progressbar.is_some() {
+        build_command.args(["--log-format", "internal-json"]);
+    }
+    run_remote_build_command(data, build_command).await
+}
 
+pub(crate) fn is_pinned_github_flake(repo: &str) -> bool {
+    let Some(repo) = repo.strip_prefix("github:") else {
+        return false;
+    };
+    let parts: Vec<_> = repo.split('/').collect();
+    let [owner, name, rev] = parts.as_slice() else {
+        return false;
+    };
+    [owner, name].iter().all(|part| {
+        !part.is_empty()
+            && **part != "."
+            && **part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    }) && rev.len() == 40
+        // Nix's github: fetcher treats uppercase hex as a ref, not a rev,
+        // so only lowercase hex is unambiguously a full commit SHA.
+        && rev.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// GC-root directory prefix for remote evaluation, under the profile's
+/// `tempPath` (default `/tmp`). The directory is interpolated unquoted into
+/// commands run by the target's shell as `sshUser`, so only absolute paths
+/// made of shell-safe characters are accepted; anything else is rejected
+/// rather than quoted, keeping the default `/tmp/...` shape unchanged.
+fn remote_root_prefix(temp_path: Option<&Path>) -> Result<String, PushProfileError> {
+    let base = temp_path.unwrap_or_else(|| Path::new("/tmp"));
+    let base_str = base
+        .to_str()
+        .ok_or_else(|| PushProfileError::InvalidRemoteRoot(base.display().to_string()))?;
+    if base_str == "/" {
+        return Ok("/deploy-rs-root.".to_string());
+    }
+    let trimmed = base_str.trim_end_matches('/');
+    if !trimmed.starts_with('/')
+        || trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))
+        || trimmed.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err(PushProfileError::InvalidRemoteRoot(base_str.to_string()));
+    }
+    Ok(format!("{trimmed}/deploy-rs-root."))
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteEvalRoot(String);
+
+impl RemoteEvalRoot {
+    pub(crate) fn directory(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) async fn reserve(data: &PushProfileData) -> Result<Self, PushProfileError> {
+        let prefix = remote_root_prefix(data.deploy_data.merged_settings.temp_path.as_deref())?;
+        let output = command::Command::new(remote_eval_ssh(
+            data,
+            format!("mktemp -d {prefix}XXXXXXXXXX"),
+        ))
+        .run()
+        .await
+        .map_err(PushProfileError::RemoteRootCommand)?;
+        let directory = std::str::from_utf8(&output.stdout)
+            .map_err(PushProfileError::BuildStdoutUtf8)?
+            .trim()
+            .to_owned();
+        if directory.strip_prefix(&prefix).is_some_and(|suffix| {
+            suffix.len() == 10 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
+            Ok(Self(directory))
+        } else {
+            Err(PushProfileError::InvalidRemoteRoot(directory))
+        }
+    }
+
+    pub(crate) async fn release(&self, data: &PushProfileData) -> Result<(), PushProfileError> {
+        let directory = &self.0;
+        command::Command::new(remote_eval_ssh(
+            data,
+            format!("test ! -L {directory} && rm -f -- {directory}/result && rmdir -- {directory}"),
+        ))
+        .run()
+        .await
+        .map_err(PushProfileError::RemoteRootCommand)?;
+        Ok(())
+    }
+}
+
+fn remote_eval_ssh(data: &PushProfileData, remote_command: String) -> Command {
+    let deploy = &data.deploy_data;
+    let hostname = deploy
+        .cmd_overrides
+        .hostname
+        .as_deref()
+        .unwrap_or(&deploy.node.node_settings.hostname);
+    let mut ssh = Command::new("ssh");
+    // `-o RequestTTY=no` must come before `-T` and any user `sshOpts`, so a
+    // `-t` in sshOpts cannot allocate a PTY and corrupt stdout with banners.
+    ssh.arg("-o")
+        .arg("RequestTTY=no")
+        .arg("-T")
+        .args(&deploy.merged_settings.ssh_opts)
+        .arg("--")
+        .arg(format!("{}@{}", data.deploy_defs.ssh_user, hostname))
+        .arg(remote_command)
+        .stdin(Stdio::null());
+    ssh
+}
+
+/// Native flake installable for a profile's `path` on the target. Using
+/// the installable form (rather than `--expr '(builtins.getFlake ...).path.out'`)
+/// keeps `--no-update-lock-file` effective, preserves eval-cache, and works
+/// for string store paths or derivations whose primary output is not `out`.
+pub(crate) fn remote_eval_installable(repo: &str, node_name: &str, profile_name: &str) -> String {
+    format!(
+        "{}#deploy.nodes.{}.profiles.{}.path",
+        repo,
+        super::cli::nix_string(node_name),
+        super::cli::nix_string(profile_name),
+    )
+}
+
+async fn evaluate_and_build_remotely(data: &PushProfileData) -> Result<String, PushProfileError> {
+    let deploy = &data.deploy_data;
+    let root = data
+        .remote_root
+        .as_ref()
+        .ok_or(PushProfileError::MissingRemoteRoot)?;
+
+    let installable = remote_eval_installable(&data.repo, &deploy.node_name, &deploy.profile_name);
+    let mut remote_command = format!(
+        "nix --extra-experimental-features 'nix-command flakes' build --out-link {}/result --print-out-paths --no-update-lock-file",
+        root.0,
+    );
+    if deploy.progressbar.is_some() {
+        remote_command.push_str(" --log-format internal-json");
+    }
+    // SSH passes the command through the target's shell. Single-quote the
+    // installable after escaping Nix string interpolation above.
+    remote_command.push_str(&format!(" '{}'", installable.replace('\'', "'\"'\"'")));
+
+    let path = run_remote_build_command(data, remote_eval_ssh(data, remote_command)).await?;
+    if !valid_remote_store_path(&path) {
+        return Err(PushProfileError::InvalidRemoteStorePath(path));
+    }
+    Ok(path)
+}
+
+fn valid_remote_store_path(path: &str) -> bool {
+    path.strip_prefix("/nix/store/")
+        .and_then(|path| path.split_once('-'))
+        .is_some_and(|(hash, name)| {
+            hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-._=".contains(&b))
+        })
+}
+
+async fn run_remote_build_command(
+    data: &PushProfileData,
+    mut build_command: Command,
+) -> Result<String, PushProfileError> {
+    let build_output = {
         if let Some(pb) = &data.deploy_data.progressbar {
             // Concurrent deploy: route nix's output through the spinner.
-            build_command.arg("--log-format").arg("internal-json");
             debug!("build command: {:?}", build_command);
             let mut child = build_command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("failed to spawn nix build command");
+                .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
 
             // The realised store path arrives on stdout as a plain line,
             // while only stderr carries the `@nix ...` progress events, so
@@ -565,12 +755,20 @@ pub async fn build_profile_remotely(
                     .map(|_| buf)
             });
 
-            update_pb_with_child_output(pb, &mut child).await;
+            let last_plain_line = update_pb_with_child_output(pb, &mut child).await;
 
             let status = child
                 .wait()
                 .await
                 .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
+            if !status.success() {
+                // Surface the last plain stderr line (e.g. the SSH failure)
+                // above the bar so it is not lost behind the bare
+                // `Build exited with status ...` error.
+                if let Some(line) = last_plain_line {
+                    pb.println(line);
+                }
+            }
             let stdout = stdout_task
                 .await
                 .map_err(|e| {
@@ -609,6 +807,9 @@ pub async fn build_profile_remotely(
 }
 
 pub async fn build_profile(data: &PushProfileData) -> Result<String, PushProfileError> {
+    if data.deploy_data.merged_settings.remote_eval == Some(true) {
+        return evaluate_and_build_remotely(data).await;
+    }
     let profile_settings = &data.deploy_data.profile.profile_settings;
 
     let supports_caret = data.supports_flakes
@@ -628,10 +829,11 @@ pub async fn build_profile(data: &PushProfileData) -> Result<String, PushProfile
         debug!("Using drvPath from flake: {}", drv_path);
         deriver_for_build(drv_path.clone(), supports_caret).await?
     } else {
-        debug!(
-            "Finding the deriver of store path for {}",
-            &profile_settings.path
-        );
+        let path = profile_settings
+            .path
+            .as_deref()
+            .ok_or(PushProfileError::MissingPath)?;
+        debug!("Finding the deriver of store path for {}", path);
 
         // `nix-store --query --deriver` doesn't work on invalid paths, so we parse output of show-derivation :(
         let mut show_derivation_command = Command::new("nix");
@@ -639,7 +841,7 @@ pub async fn build_profile(data: &PushProfileData) -> Result<String, PushProfile
             .arg("--experimental-features")
             .arg("nix-command")
             .arg("show-derivation")
-            .arg(&profile_settings.path);
+            .arg(path);
         let show_derivation_command_str = format!("{:?}", show_derivation_command);
 
         let show_derivation_output = command::Command::new(show_derivation_command)
@@ -827,7 +1029,7 @@ pub async fn push_profile(data: &PushProfileData, closure: &str) -> Result<(), P
                 .spawn()
                 .expect("failed to spawn nix copy command");
 
-            update_pb_with_child_output(pb, &mut child).await;
+            let _ = update_pb_with_child_output(pb, &mut child).await;
 
             child
                 .wait()
@@ -881,5 +1083,84 @@ mod test {
         let stdout = b"/nix/store/a\n/nix/store/b\n";
         let err = parse_build_out_path(stdout).expect_err("multiline stdout must error");
         assert!(matches!(err, PushProfileError::BuildStdoutMultiline(_)));
+    }
+}
+
+#[cfg(test)]
+mod remote_eval_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_full_github_commit_references() {
+        let pinned = "github:example/deploy/0123456789abcdef0123456789abcdef01234567";
+        assert!(is_pinned_github_flake(pinned));
+        for invalid in [
+            ".",
+            "github:example/deploy",
+            "github:example/deploy/master",
+            "github:example/deploy/0123456",
+            // Uppercase (and mixed-case) hex: Nix treats this as a ref, not a rev.
+            "github:example/deploy/0123456789ABCDEF0123456789ABCDEF01234567",
+            "github:example/deploy/0123456789Abcdef0123456789abcdef01234567",
+            "github:example/../0123456789abcdef0123456789abcdef01234567",
+            &format!("{pinned}?dir=subdir"),
+            &format!("{pinned};echo"),
+        ] {
+            assert!(!is_pinned_github_flake(invalid), "{}", invalid);
+        }
+    }
+
+    #[test]
+    fn remote_eval_installable_uses_native_flake_form() {
+        assert_eq!(
+            remote_eval_installable(
+                "github:example/deploy/0123456789abcdef0123456789abcdef01234567",
+                "example.com",
+                "system",
+            ),
+            "github:example/deploy/0123456789abcdef0123456789abcdef01234567#deploy.nodes.\"example.com\".profiles.\"system\".path"
+        );
+    }
+
+    #[test]
+    fn remote_root_prefix_honours_temp_path_and_rejects_unsafe_paths() {
+        assert_eq!(remote_root_prefix(None).unwrap(), "/tmp/deploy-rs-root.");
+        assert_eq!(
+            remote_root_prefix(Some(Path::new("/var/tmp/"))).unwrap(),
+            "/var/tmp/deploy-rs-root."
+        );
+        assert_eq!(
+            remote_root_prefix(Some(Path::new("/"))).unwrap(),
+            "/deploy-rs-root."
+        );
+        for invalid in [
+            "relative",
+            "tmp/x",
+            "/tmp/../etc",
+            "/tmp/./x",
+            "/tmp/with space",
+            "/tmp/$(id)",
+            "/tmp/a;b",
+        ] {
+            assert!(
+                remote_root_prefix(Some(Path::new(invalid))).is_err(),
+                "{}",
+                invalid
+            );
+        }
+    }
+
+    #[test]
+    fn remote_build_stdout_must_be_safe_to_use_in_activation() {
+        let path = "/nix/store/00000000000000000000000000000000-profile";
+        assert!(valid_remote_store_path(path));
+        for invalid in [
+            "/tmp/profile".to_owned(),
+            format!("{path}/child"),
+            format!("{path};echo"),
+            format!("{path} $(echo)"),
+        ] {
+            assert!(!valid_remote_store_path(&invalid), "{}", invalid);
+        }
     }
 }
