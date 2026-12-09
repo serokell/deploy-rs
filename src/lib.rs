@@ -599,7 +599,7 @@ impl DeployData {
         let profile_user = self.get_profile_user()?;
 
         let sudo: Option<String> = match self.merged_settings.user {
-            Some(ref user) if ssh_user.as_ref().is_none_or(|u| u != user) => {
+            Some(ref user) if self.login_user().as_ref() != Some(user) => {
                 Some(format!("{} {}", self.get_sudo(), user))
             }
             _ => None,
@@ -611,6 +611,42 @@ impl DeployData {
             sudo,
             sudo_password: None,
         })
+    }
+
+    /// The user that SSH logs in as. Without `sshUser`, `ssh -G` resolves it from
+    /// the SSH config, falling back to the local username. `None` if that fails.
+    fn login_user(&self) -> Option<String> {
+        if let Some(ref ssh_user) = self.merged_settings.ssh_user {
+            return Some(ssh_user.clone());
+        }
+
+        let hostname = match self.cmd_overrides.hostname {
+            Some(ref x) => x,
+            None => &self.node.node_settings.hostname,
+        };
+
+        let login_user = std::process::Command::new("ssh")
+            .arg("-G")
+            .args(&self.merged_settings.ssh_opts)
+            .arg(hostname)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|stdout| {
+                stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix("user ").map(str::to_owned))
+            });
+
+        if login_user.is_none() {
+            log::warn!(
+                "Could not get the SSH login user for {} from `ssh -G`, so activation will use sudo. Set `sshUser` to avoid this.",
+                hostname
+            );
+        }
+
+        login_user
     }
 
     fn get_profile_user(&self) -> Result<String, DeployDataDefsError> {

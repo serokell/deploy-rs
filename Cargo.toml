@@ -47,7 +47,6 @@ signal-hook = "0.3"
 thiserror = "2.0"
 tokio = { version = "1.44.0", features = [ "process", "macros", "sync", "rt-multi-thread", "fs", "time", "io-util", "rt", "full" ] }
 toml = "0.8"
-whoami = "1.6"
 yn = "0.1"
 rpassword = "7.3.1"
 unescape = "0.1.0"

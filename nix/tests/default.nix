@@ -308,4 +308,22 @@ in {
       server.succeed("grep -qx good /tmp/rollback-test-generation")
     '';
   };
+  # e2e test for #208. The node sets `user` but not `sshUser`, so deploy-rs must
+  # leave the login user to the client's SSH config. That user is `user`, so
+  # activation must run as it without sudo. Logging in as root and then using
+  # sudo fails the assert, and using sudo as `deploy` fails, as it has no rights.
+  ssh-config-user = mkTest {
+    name = "ssh-config-user";
+    user = "deploy";
+    deploySteps = ''
+      client.succeed(
+        "printf 'Host server\\n  User deploy\\n  StrictHostKeyChecking no\\n  UserKnownHostsFile /dev/null\\n'"
+        " > /root/.ssh/config"
+      )
+      client.succeed("deploy -s .#ssh-config-user -- --offline >&2")
+
+      login = server.succeed("cat /tmp/deploy-rs-login-user").strip()
+      assert login == "deploy no-sudo", f"expected a login as deploy without sudo, got {login!r}"
+    '';
+  };
 }

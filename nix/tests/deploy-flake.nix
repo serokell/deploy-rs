@@ -122,6 +122,17 @@
           in deploy-rs.lib.${system}.activate.custom activateProfile "$PROFILE/bin/activate";
         };
       };
+      # Only exists for the ssh-config-user test (#208). Without `sshUser`, the
+      # client's SSH config decides who deploy-rs logs in as.
+      ssh-config-user = {
+        hostname = "server";
+        user = "${user}";
+        profiles."login-user".path = let
+          activateProfile = pkgs.writeShellScriptBin "activate" ''
+            echo "$(id -un) ''${SUDO_USER:-no-sudo}" > /tmp/deploy-rs-login-user
+          '';
+        in deploy-rs.lib.${system}.activate.custom activateProfile "$PROFILE/bin/activate";
+      };
       rollback-good = {
         hostname = "server";
         sshUser = "root";

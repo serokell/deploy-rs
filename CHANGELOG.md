@@ -23,6 +23,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   take it. `init_logger`, `deploy_profile`, and `revoke` keep their 1.0.0
   signatures and print emoji as before. (#360)
 
+### Changed
+
+- When `sshUser` is not set, `deploy` no longer logs in as the local username.
+  It passes only the hostname to `ssh` and `nix copy`, so the `User` in
+  `~/.ssh/config` applies. Without such an entry, SSH still uses the local
+  username. `deploy` asks `ssh -G` for the login user to decide whether
+  activation needs `sudo`. (#208, #383)
+- `DeployDefs::ssh_user` is now an `Option<String>`. It is `None` when `sshUser`
+  is not set. (#383)
+
 ### Fixed
 
 - Fixed auto rollback after a failed activation when magic rollback is enabled.

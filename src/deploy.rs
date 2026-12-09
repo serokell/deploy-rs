@@ -623,7 +623,7 @@ pub async fn deploy_profile_with_options(
         None => &deploy_data.node.node_settings.hostname,
     };
 
-    let ssh_addr = make_ssh_addr(&deploy_defs.ssh_user, &hostname);
+    let ssh_addr = make_ssh_addr(&deploy_defs.ssh_user, hostname);
 
     let mut ssh_activate_command = Command::new("ssh");
     ssh_activate_command
