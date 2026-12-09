@@ -30,7 +30,7 @@ struct ActivateCommandData<'a> {
     no_emoji: bool,
 }
 
-fn make_ssh_addr(user: &Option<String>, hostname: &str) -> String {
+pub(crate) fn make_ssh_addr(user: &Option<String>, hostname: &str) -> String {
     match user {
         Some(user) => format!("{}@{}", user, hostname),
         None => hostname.into(),
