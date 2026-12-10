@@ -32,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A deployment that timed out waiting for confirmation no longer leaves its
   canary file behind, which made later deployments of the same closure report
   success while the host rolled back. (#415)
+- Fixed magic rollback on macOS targets rolling back every deployment after
+  `confirmTimeout`, even when `deploy` had confirmed it. `/tmp` is a symlink to
+  `/private/tmp` there, and the confirmation was never noticed under the
+  symlinked path. (#404)
 
 ## [1.0.0] - 2026-10-19
 
