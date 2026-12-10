@@ -302,7 +302,17 @@ fn confirmation_watcher(
     notify::Error,
 > {
     let (deleted, done) = mpsc::channel(1);
-    let lock_path = lock_path.to_path_buf();
+    // Canonicalize watched paths for macOS (e.g., /tmp -> /private/tmp)
+    let temp_path = temp_path
+        .canonicalize()
+        .unwrap_or_else(|_| temp_path.to_path_buf());
+    let lock_path = match (
+        lock_path.parent().and_then(|p| p.canonicalize().ok()),
+        lock_path.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => lock_path.to_path_buf(),
+    };
 
     let mut watcher =
         recommended_watcher(move |res: Result<notify::event::Event, notify::Error>| {
@@ -326,7 +336,7 @@ fn confirmation_watcher(
             }
         })?;
 
-    watcher.watch(temp_path, RecursiveMode::NonRecursive)?;
+    watcher.watch(&temp_path, RecursiveMode::NonRecursive)?;
 
     Ok((watcher, done))
 }
@@ -388,8 +398,6 @@ pub async fn activation_confirmation(
     confirm_timeout: u16,
     closure: String,
 ) -> Result<(), ActivationConfirmationError> {
-    // Canonicalize temp_path for macOS (e.g., /tmp -> /private/tmp)
-    let temp_path = temp_path.canonicalize().unwrap_or(temp_path);
     let lock_path = deploy::make_lock_path(&temp_path, &closure);
 
     debug!("Ensuring parent directory exists for canary file");
@@ -480,16 +488,7 @@ mod tests {
         ));
 
         let canary_path = deploy::make_lock_path(&link_path, &closure);
-        timeout(Duration::from_secs(5), async {
-            while !fs::try_exists(&canary_path)
-                .await
-                .expect("check canary file existence")
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("canary file was not created before deadline");
+        wait_for_path(&canary_path).await;
 
         fs::remove_file(&canary_path)
             .await
@@ -502,6 +501,56 @@ mod tests {
 
         let _ = fs::remove_dir_all(&real_path).await;
         let _ = fs::remove_file(&link_path).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activation_confirmation_matches_nonexistent_subdir_under_symlink() {
+        let id = TEMP_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
+        let real_path = test_directory("canary-nested-real", id).await;
+        let link_path = env::temp_dir().join(format!(
+            "deploy-rs-canary-nested-link-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&link_path).await;
+        std::os::unix::fs::symlink(&real_path, &link_path).expect("create symlinked temp path");
+
+        let nested_path = link_path.join("nested");
+        let closure = test_closure(id);
+        let waiting = tokio::spawn(activation_confirmation(
+            nested_path.clone(),
+            10,
+            closure.clone(),
+        ));
+
+        let canary_path = deploy::make_lock_path(&nested_path, &closure);
+        wait_for_path(&canary_path).await;
+
+        fs::remove_file(&canary_path)
+            .await
+            .expect("remove canary file");
+
+        waiting
+            .await
+            .expect("join activation confirmation task")
+            .expect("confirmation must arrive for nonexistent subdir under symlink");
+
+        let _ = fs::remove_dir_all(&real_path).await;
+        let _ = fs::remove_file(&link_path).await;
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_path(path: &Path) {
+        timeout(Duration::from_secs(5), async {
+            while !fs::try_exists(path)
+                .await
+                .expect("check canary file existence")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("canary file was not created before deadline");
     }
 
     fn test_closure(id: u64) -> String {
