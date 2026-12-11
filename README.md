@@ -235,9 +235,9 @@ This is a set of options that can be put in any of the above definitions, with t
   # This defaults to `true`
   magicRollback = true;
 
-  # The path which deploy-rs will use for temporary files, this is currently only used by `magicRollback` to create an inotify watcher in for confirmations
+  # The path which deploy-rs will use for temporary files, used by `magicRollback` to create an inotify watcher in for confirmations and by `remoteEval` for its temporary GC root on the target
   # If not specified, this will default to `/tmp`
-  # (if `magicRollback` is in use, this _must_ be writable by `user`)
+  # (if `magicRollback` is in use, this _must_ be writable by `user`; if `remoteEval` in use, it must exist and be writable by `sshUser` on the target)
   tempPath = "/home/someuser/.deploy-rs";
 
   # Build the derivation on the target system.
@@ -256,6 +256,26 @@ This is a set of options that can be put in any of the above definitions, with t
 ```
 
 Some of these options can be provided during `deploy` invocation to override default values or values provided in your flake, see `deploy --help`.
+
+### Evaluate and build on the target
+
+Set `remoteEval = true` at the deploy, node, or profile level to evaluate the profile's derivation on the target. The most specific setting wins. Use `--remote-eval` or `--remote-eval=false` to override the flake settings. The default is `false`. Remote evaluation implies `remoteBuild = true` for that profile.
+
+```console
+deploy --skip-checks --remote-eval 'github:OWNER/REPO/FULL_COMMIT_SHA#node.profile'
+```
+
+The controller evaluates deployment metadata. The target evaluates and builds the selected profile's `path` as `sshUser`, using the existing SSH options. The usual profile user and rollback settings apply during activation.
+
+Use a GitHub flake reference with a full 40-character **lowercase** hexadecimal commit SHA (e.g. `github:OWNER/REPO/0123456789abcdef0123456789abcdef01234567`) and locked inputs that both machines can access. Uppercase or mixed-case hex is treated by Nix's `github:` fetcher as a ref rather than a rev, so it is rejected. For private repositories, the target needs access on its own: configure e.g. `nix.conf` `access-tokens = github.com <token>` (or the equivalent netrc) for `sshUser` on the target, since the target — not the controller — fetches the flake. `nix` must also be on the non-interactive SSH `PATH` of `sshUser` (a `nix` that is only installed for interactive shells will not be found).
+
+Use `--skip-checks` because flake checks can force profile derivations on the controller. Remote evaluation does not support local flakes, non-flake deployments, extra Nix arguments after `--`, or result links. Local flake support is deferred until archive transfer and lock identity are verified.
+
+Node and profile names used with `remoteEval` must be non-empty, not `.` or `..`, and made only of letters, digits, `-`, `_`, or `.` — dots are allowed so FQDN node names such as `"example.com"` work.
+
+Trust boundary: the store path returned by the target's evaluation (running as `sshUser`) is the path that gets activated, via `sudo` as `user` when `user` differs from `sshUser`. A compromised `sshUser`, or a malicious/hostile Nix configuration or flake on the target, can therefore return an arbitrary store path that deploy-rs will execute with sudo privileges. Only enable `remoteEval` with an `sshUser` you trust, and deploy-rs emits a warning when sudo activation is combined with `remoteEval`.
+
+The build creates a temporary GC root on the target as `sshUser`, under the profile's `tempPath` (default `/tmp`), e.g. `/tmp/deploy-rs-root.*`. deploy-rs releases it after activation or rollback, or after a build failure prevents activation. If the controller is interrupted, cleanup fails, or SSH cannot confirm that activation or rollback exited, a root may remain under `tempPath`. Remove the specific abandoned directory's `result` link only after its deployment has stopped.
 
 ## About Serokell
 

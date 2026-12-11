@@ -86,6 +86,10 @@ pub struct Opts {
     #[arg(long)]
     remote_build: bool,
 
+    /// Evaluate and build profiles on the target (use --remote-eval=false to disable)
+    #[arg(long, require_equals = true, num_args = 0..=1, default_missing_value = "true")]
+    remote_eval: Option<bool>,
+
     /// Override the SSH user with the given value
     #[arg(long)]
     ssh_user: Option<String>,
@@ -221,10 +225,36 @@ pub enum GetDeploymentDataError {
     ProfileNoNode,
 }
 
+pub(crate) fn nix_string(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace("${", "\\${")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t")
+    )
+}
+
+/// Node/profile names used in the remote-eval flake installable must be
+/// shell- and Nix-safe attribute names. Dots are allowed so FQDN node names
+/// such as `example.com` work; `.` and `..` are rejected.
+pub(crate) fn remote_eval_selector_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 /// Evaluates the Nix in the given `repo` and return the processed Data from it
 async fn get_deployment_data(
     supports_flakes: bool,
     flakes: &[deploy::DeployFlake<'_>],
+    remote_eval: Option<bool>,
     extra_build_args: &[String],
 ) -> Result<Vec<deploy::data::Data>, GetDeploymentDataError> {
     futures_util::stream::iter(flakes).then(|flake| async move {
@@ -237,72 +267,49 @@ async fn get_deployment_data(
         Command::new("nix-instantiate")
     };
 
-    // Auto-extracts `drvPath` for profiles whose `path` is a derivation, so the
-    // binary can resolve content-addressed and floating-output derivations
-    // whose eval-time `outPath` is a placeholder. The Nix file is a
-    // self-contained function from `deploy` to `deploy`; see
-    // `nix/transform-deploy.nix`.
-    let patch_deploy = include_str!("../nix/transform-deploy.nix");
+    let override_value = match remote_eval {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    let patch_deploy = format!(
+        "({}) {override_value}",
+        include_str!("../nix/transform-deploy.nix")
+    );
 
     if supports_flakes {
+        // Always use the native flake installable so evaluation keeps
+        // eval-cache and stays unaffected by `trust-tarballs-from-git-forges`
+        // settings that only apply to `builtins.getFlake`.
         eval_command
             .arg("eval")
             .arg("--json")
-            .arg(format!("{}#deploy", flake.repo))
-            // We use --apply instead of --expr so that we don't have to deal with builtins.getFlake
-            .arg("--apply");
-        match (&flake.node, &flake.profile) {
-            (Some(node), Some(profile)) => {
-                // Ignore all nodes and all profiles but the one we're evaluating
-                eval_command.arg(format!(
-                    r#"
-                      deploy:
-                      let patchDeploy = ({2}); in
-                      patchDeploy (deploy // {{
-                        nodes = {{
-                          "{0}" = deploy.nodes."{0}" // {{
-                            profiles = {{
-                              inherit (deploy.nodes."{0}".profiles) "{1}";
-                            }};
-                          }};
-                        }};
-                      }})
-                     "#,
-                    node, profile, patch_deploy
-                ))
-            }
-            (Some(node), None) => {
-                // Ignore all nodes but the one we're evaluating
-                eval_command.arg(format!(
-                    r#"
-                      deploy:
-                      let patchDeploy = ({1}); in
-                      patchDeploy (deploy // {{
-                        nodes = {{
-                          inherit (deploy.nodes) "{0}";
-                        }};
-                      }})
-                    "#,
-                    node, patch_deploy
-                ))
-            }
-            (None, None) => {
-                // We need to evaluate all profiles of all nodes anyway, so just do it strictly
-                eval_command.arg(format!("deploy: ({}) deploy", patch_deploy))
-            }
+            .arg(format!("{}#deploy", flake.repo));
+
+        let selection = match (&flake.node, &flake.profile) {
+            (Some(node), Some(profile)) => format!(
+                r#"let node = {node}; profile = {profile}; n = deploy.nodes.${{node}}; in
+                   deploy // {{ nodes = {{ ${{node}} = n // {{
+                     profiles = {{ ${{profile}} = n.profiles.${{profile}}; }};
+                   }}; }}; }}"#,
+                node = nix_string(node),
+                profile = nix_string(profile),
+            ),
+            (Some(node), None) => format!(
+                r#"let node = {}; in deploy // {{ nodes = {{ ${{node}} = deploy.nodes.${{node}}; }}; }}"#,
+                nix_string(node),
+            ),
+            (None, None) => "deploy".into(),
             (None, Some(_)) => return Err(GetDeploymentDataError::ProfileNoNode),
-        }
+        };
+        eval_command.arg("--apply").arg(format!("deploy: ({patch_deploy}) ({selection})"));
     } else {
         eval_command
-            .arg("--strict")
-            .arg("--read-write-mode")
-            .arg("--json")
-            .arg("--eval")
-            .arg("-E")
+            .args(["--strict", "--read-write-mode", "--json", "--eval", "-E"])
             .arg(format!(
-                "({1}) (let r = import {0}/.; in if builtins.isFunction r then (r {{}}).deploy else r.deploy)",
-                flake.repo, patch_deploy
-            ))
+                "({patch_deploy}) (let r = import {}/.; in if builtins.isFunction r then (r {{}}).deploy else r.deploy)",
+                flake.repo
+            ));
     };
 
     eval_command.args(extra_build_args).stdout(Stdio::piped());
@@ -336,7 +343,7 @@ async fn get_deployment_data(
 struct PromptPart<'a> {
     user: &'a str,
     ssh_user: &'a str,
-    path: &'a str,
+    path: String,
     hostname: &'a str,
     ssh_opts: &'a [String],
 }
@@ -350,14 +357,17 @@ fn print_deployment(
 ) -> Result<(), toml::ser::Error> {
     let mut part_map: HashMap<String, HashMap<String, PromptPart>> = HashMap::new();
 
-    for (_, data, defs) in parts {
+    for (flake, data, defs) in parts {
         let settings = &data.profile.profile_settings;
-        // Pre-build, a floating-output profile's `path` is just an opaque
-        // placeholder. Show the `.drv` instead so the preview is meaningful.
-        let displayed_path: &str = if settings.path.starts_with("/nix/store/") {
-            &settings.path
-        } else {
-            settings.drv_path.as_deref().unwrap_or(&settings.path)
+        let displayed_path = match settings.path.as_deref() {
+            Some(path) if path.starts_with("/nix/store/") => path.to_owned(),
+            Some(path) => settings.drv_path.as_deref().unwrap_or(path).to_owned(),
+            None => format!(
+                "{}#deploy.nodes.{}.profiles.{}.path (remote eval)",
+                flake.repo,
+                nix_string(&data.node_name),
+                nix_string(&data.profile_name),
+            ),
         };
         part_map
             .entry(data.node_name.to_string())
@@ -470,6 +480,20 @@ pub enum RunDeployError {
     RevokeProfile(String, String, deploy::deploy::RevokeProfileError),
     #[error("Deployment to node {0} failed, rolled back to previous generation")]
     Rollback(String),
+    #[error("Profile {0} on node {1} has no path")]
+    MissingPath(String, String),
+    #[error(
+        "remoteEval requires a github:OWNER/REPO/COMMIT flake reference with a full commit SHA"
+    )]
+    UnpinnedRemoteEval,
+    #[error("remoteEval does not support extra Nix arguments after --")]
+    RemoteEvalExtraArgs,
+    #[error("remoteEval does not support --keep-result or --result-path")]
+    RemoteEvalResultLink,
+    #[error(
+        "remoteEval requires node and profile names made of letters, digits, hyphens, underscores, or dots (and not empty, `.`, or `..`)"
+    )]
+    RemoteEvalSelector,
 }
 
 type ToDeploy<'a> = Vec<(
@@ -479,8 +503,8 @@ type ToDeploy<'a> = Vec<(
     (&'a str, &'a deploy::data::Profile),
 )>;
 
-// (node_name, profile_name, closure) for a profile that finished building.
-type BuiltProfile = (String, String, String);
+// Index into parts and the realised closure for that deployment.
+type BuiltProfile = (usize, String);
 // Per-host build results from the async remote-build pipeline: one Vec of
 // BuiltProfile per host (built in order), or an error if that host's build failed.
 type RemoteBuildResults = Vec<Result<Vec<BuiltProfile>, RunDeployError>>;
@@ -640,6 +664,29 @@ async fn run_deploy(
             }
         }
 
+        if deploy_data.merged_settings.remote_eval == Some(true) {
+            if !supports_flakes || !deploy::push::is_pinned_github_flake(deploy_flake.repo) {
+                return Err(RunDeployError::UnpinnedRemoteEval);
+            }
+            if ![node_name, profile_name]
+                .iter()
+                .all(|name| remote_eval_selector_is_valid(name))
+            {
+                return Err(RunDeployError::RemoteEvalSelector);
+            }
+            if !extra_build_args.is_empty() {
+                return Err(RunDeployError::RemoteEvalExtraArgs);
+            }
+            if keep_result || result_path.is_some() {
+                return Err(RunDeployError::RemoteEvalResultLink);
+            }
+        } else if profile.profile_settings.path.is_none() {
+            return Err(RunDeployError::MissingPath(
+                profile_name.to_owned(),
+                node_name.to_owned(),
+            ));
+        }
+
         let mut deploy_defs = deploy_data.defs()?;
 
         if deploy_data
@@ -675,6 +722,13 @@ async fn run_deploy(
             deploy_defs.sudo_password = Some(sudo_password);
         }
 
+        if deploy_data.merged_settings.remote_eval == Some(true) && deploy_defs.sudo.is_some() {
+            warn!(
+                "remoteEval with sudo: the store path returned by sshUser `{}` on node `{}` will be executed via sudo as `{}`. Only use an sshUser you trust to return a genuine profile path.",
+                deploy_defs.ssh_user, deploy_data.node_name, deploy_defs.profile_user,
+            );
+        }
+
         parts.push((deploy_flake, deploy_data, deploy_defs));
     }
 
@@ -689,40 +743,122 @@ async fn run_deploy(
         print_deployment(&parts[..])?;
     }
 
-    let data_iter = || {
-        parts.iter().map(
-            |(deploy_flake, deploy_data, deploy_defs)| deploy::push::PushProfileData {
-                supports_flakes,
-                check_sigs,
-                repo: deploy_flake.repo.to_string(),
-                deploy_data: deploy_data.clone(),
-                deploy_defs: deploy_defs.clone(),
-                keep_result,
-                result_path: result_path.map(str::to_string),
-                extra_build_args: extra_build_args.to_vec(),
-            },
-        )
-    };
+    let mut build_data: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, (deploy_flake, deploy_data, deploy_defs))| {
+            (
+                index,
+                deploy::push::PushProfileData {
+                    supports_flakes,
+                    check_sigs,
+                    repo: deploy_flake.repo.to_string(),
+                    deploy_data: deploy_data.clone(),
+                    deploy_defs: deploy_defs.clone(),
+                    keep_result,
+                    result_path: result_path.map(str::to_string),
+                    extra_build_args: extra_build_args.to_vec(),
+                    remote_root: None,
+                },
+            )
+        })
+        .collect();
 
-    let (remote_builds, local_builds): (Vec<_>, Vec<_>) = data_iter().partition(|data| {
-        data.deploy_data
-            .merged_settings
-            .remote_build
-            .unwrap_or_default()
-    });
+    // Track reservations outside the build tasks so partial successes and build
+    // errors cannot drop the information needed to release their roots.
+    let mut retained_roots = Vec::new();
+    let result = async {
+        for (_, data) in &mut build_data {
+            if data.deploy_data.merged_settings.remote_eval == Some(true) {
+                data.remote_root = Some(
+                    deploy::push::RemoteEvalRoot::reserve(data)
+                        .await
+                        .map_err(|err| {
+                            RunDeployError::BuildProfile(
+                                data.deploy_data.profile_name.clone(),
+                                data.deploy_data.node_name.clone(),
+                                err,
+                            )
+                        })?,
+                );
+            }
+        }
+        build_and_activate(
+            &parts,
+            &build_data,
+            &mut retained_roots,
+            dry_activate,
+            boot,
+            test,
+            rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true),
+            no_progress,
+            demarcate_output,
+            output_options,
+            mp,
+        )
+        .await
+    }
+    .await;
+
+    for (index, data) in &build_data {
+        if let Some(root) = &data.remote_root {
+            if retained_roots.contains(index) {
+                warn!(
+                    "Retaining remote evaluation GC root {} on node {} because SSH did not confirm the remote command exited",
+                    root.directory(), data.deploy_data.node_name,
+                );
+            } else if let Err(err) = root.release(data).await {
+                warn!(
+                    "Failed to release remote evaluation GC root {} on node {}: {}",
+                    root.directory(),
+                    data.deploy_data.node_name,
+                    err,
+                );
+            }
+        }
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_and_activate(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+    build_data: &[(usize, deploy::push::PushProfileData)],
+    retained_roots: &mut Vec<usize>,
+    dry_activate: bool,
+    boot: bool,
+    test: bool,
+    rollback_succeeded: bool,
+    no_progress: bool,
+    demarcate_output: bool,
+    output_options: deploy::OutputOptions,
+    mp: MultiProgress,
+) -> Result<(), RunDeployError> {
+    let (remote_builds, local_builds): (Vec<_>, Vec<_>) =
+        build_data.iter().cloned().partition(|(_, data)| {
+            data.deploy_data
+                .merged_settings
+                .remote_build
+                .unwrap_or_default()
+        });
 
     // the grouping by host will retain each hosts ordering by profiles_order since the fold is synchronous
     let remote_build_map: HashMap<_, Vec<_>> =
         remote_builds
             .into_iter()
             .fold(HashMap::new(), |mut accum, elem| {
-                match accum.get_mut(&elem.deploy_data.node_name) {
+                match accum.get_mut(&elem.1.deploy_data.node_name) {
                     Some(v) => {
                         v.push(elem);
                         accum
                     }
                     None => {
-                        accum.insert(elem.deploy_data.node_name.clone(), vec![elem]);
+                        accum.insert(elem.1.deploy_data.node_name.clone(), vec![elem]);
                         accum
                     }
                 }
@@ -764,8 +900,7 @@ async fn run_deploy(
     // Build (and, for local profiles, push) phase. Each profile's build yields
     // its realised /nix/store/... path, which every subsequent step needs:
     // push, activate, confirm, and revoke. The async pipeline below reorders
-    // and regroups profiles by host, so closures are keyed by (node, profile)
-    // instead of threaded through a parallel Vec.
+    // and regroups profiles by host, so closures are keyed by deployment index.
     let (remote_results, local_results): (RemoteBuildResults, LocalBuildResults) = join!(
         // remote builds can be run asynchronously
         async move {
@@ -787,7 +922,7 @@ async fn run_deploy(
                     let mut result = Ok(());
 
                     // build profile in order, one after the other
-                    for mut profile in profiles {
+                    for (index, mut profile) in profiles {
                         let nodename = profile.deploy_data.node_name.clone();
                         let profilename = profile.deploy_data.profile_name.clone();
                         if let Some(pb) = &pb {
@@ -805,7 +940,7 @@ async fn run_deploy(
                         );
 
                         match deploy::push::build_profile(&profile).await {
-                            Ok(closure) => built.push((nodename, profilename, closure)),
+                            Ok(closure) => built.push((index, closure)),
                             Err(e) => {
                                 result =
                                     Err(RunDeployError::BuildProfile(profilename, nodename, e));
@@ -837,7 +972,7 @@ async fn run_deploy(
         async move {
             let mut set = JoinSet::new();
 
-            for mut data in local_builds.into_iter() {
+            for (index, mut data) in local_builds {
                 let node_name = data.deploy_data.node_name.to_string();
                 let profile_name = data.deploy_data.profile_name.to_string();
 
@@ -897,7 +1032,7 @@ async fn run_deploy(
                                     }
                                 }
                             }
-                            res.map(|()| (node_name, profile_name, closure))
+                            res.map(|()| (index, closure))
                         });
                     }
                     Err(e) => {
@@ -918,28 +1053,23 @@ async fn run_deploy(
 
     // abort here if any build + push or push + build failed, and collect the
     // realised closure for every profile that made it through
-    let mut closures: HashMap<(String, String), String> = HashMap::new();
+    let mut closures = HashMap::new();
     for result in remote_results {
-        for (node_name, profile_name, closure) in result? {
-            closures.insert((node_name, profile_name), closure);
-        }
+        closures.extend(result?);
     }
     for result in local_results {
-        let (node_name, profile_name, closure) = result?;
-        closures.insert((node_name, profile_name), closure);
+        let (index, closure) = result?;
+        closures.insert(index, closure);
     }
 
     // Run all activations
     // In case of an error, rollback any previoulsy made deployment.
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
-    let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs, &str)> = vec![];
-    for (_, deploy_data, deploy_defs) in &parts {
+    let mut succeeded: Vec<(usize, &deploy::DeployData, &deploy::DeployDefs, &str)> = Vec::new();
+    for (index, (_, deploy_data, deploy_defs)) in parts.iter().enumerate() {
         let closure = closures
-            .get(&(
-                deploy_data.node_name.clone(),
-                deploy_data.profile_name.clone(),
-            ))
+            .get(&index)
             .expect("every profile should have a build closure recorded");
         if let Err(e) = deploy::deploy::deploy_profile_with_options(
             deploy_data,
@@ -953,32 +1083,49 @@ async fn run_deploy(
         )
         .await
         {
+            use deploy::deploy::DeployProfileError;
+            match &e {
+                DeployProfileError::SSHWait(_) => retained_roots.push(index),
+                DeployProfileError::SSHActivate(err)
+                    if !matches!(err, command::CommandError::ExitStatus(status, _)
+                        if status.code().is_some_and(|code| code != 255)) =>
+                {
+                    retained_roots.push(index);
+                }
+                _ => {}
+            }
             error!("{}", e);
             if dry_activate {
                 info!("dry run, not rolling back");
             }
-            if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
+            if rollback_succeeded {
                 info!("Revoking previous deploys");
                 // revoking all previous deploys
                 // (adheres to profile configuration if not set explicitely by
                 //  the command line)
-                for (deploy_data, deploy_defs, prev_closure) in &succeeded {
+                for &(previous_index, deploy_data, deploy_defs, prev_closure) in &succeeded {
                     if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        deploy::deploy::revoke_with_options(
+                        let result = deploy::deploy::revoke_with_options(
                             deploy_data,
                             deploy_defs,
                             prev_closure,
                             demarcate_output,
                             output_options,
                         )
-                        .await
-                        .map_err(|e| {
-                            RunDeployError::RevokeProfile(
+                        .await;
+                        if let Err(err) = result {
+                            if matches!(&err, deploy::deploy::RevokeProfileError::SSHRevoke(ssh_err)
+                                if !matches!(ssh_err, command::CommandError::ExitStatus(status, _)
+                                    if status.code().is_some_and(|code| code != 255)))
+                            {
+                                retained_roots.push(previous_index);
+                            }
+                            return Err(RunDeployError::RevokeProfile(
                                 deploy_data.profile_name.to_string(),
                                 deploy_data.node_name.to_string(),
-                                e,
-                            )
-                        })?;
+                                err,
+                            ));
+                        }
                     }
                 }
                 return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
@@ -989,7 +1136,7 @@ async fn run_deploy(
                 e,
             ));
         }
-        succeeded.push((deploy_data, deploy_defs, closure.as_str()))
+        succeeded.push((index, deploy_data, deploy_defs, closure.as_str()));
     }
 
     Ok(())
@@ -1005,6 +1152,8 @@ pub enum RunError {
     FlakeTest(std::io::Error),
     #[error("Failed to check deployment: {0}")]
     CheckDeployment(#[from] CheckDeploymentError),
+    #[error("remoteEval requires --skip-checks because flake checks can evaluate profiles on the controller")]
+    RemoteEvalRequiresSkipChecks,
     #[error("Failed to evaluate deployment data: {0}")]
     GetDeploymentData(#[from] GetDeploymentDataError),
     #[error("Error parsing flake: {0}")]
@@ -1015,6 +1164,76 @@ pub enum RunError {
     Logger(#[from] flexi_logger::FlexiLoggerError),
     #[error("{0}")]
     RunDeploy(#[from] RunDeployError),
+}
+
+/// Rejects CLI-forced `--remote-eval` combinations that can never work
+/// remotely, before any deployment data is evaluated on the controller.
+/// `--file` deployments are covered by `using_flakes == false`. Node/profile
+/// names discovered in the flake (rather than given in the target fragment)
+/// are validated again per-profile in `run_deploy`.
+#[allow(clippy::result_large_err)]
+fn validate_cli_forced_remote_eval(
+    opts: &Opts,
+    deploy_flakes: &[deploy::DeployFlake<'_>],
+    using_flakes: bool,
+) -> Result<(), RunDeployError> {
+    if opts.remote_eval != Some(true) {
+        return Ok(());
+    }
+    if !using_flakes
+        || deploy_flakes
+            .iter()
+            .any(|flake| !deploy::push::is_pinned_github_flake(flake.repo))
+    {
+        return Err(RunDeployError::UnpinnedRemoteEval);
+    }
+    if !opts.extra_build_args.is_empty() {
+        return Err(RunDeployError::RemoteEvalExtraArgs);
+    }
+    if opts.keep_result || opts.result_path.is_some() {
+        return Err(RunDeployError::RemoteEvalResultLink);
+    }
+    for flake in deploy_flakes {
+        for selector in flake.node.iter().chain(flake.profile.iter()) {
+            if !remote_eval_selector_is_valid(selector) {
+                return Err(RunDeployError::RemoteEvalSelector);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether any profile selected for deployment resolves to `remoteEval`,
+/// honouring `--groups` filtering so unrelated remote profiles do not block
+/// a local-only group deployment when checks are enabled.
+fn deployment_requires_skip_checks(
+    data: &[deploy::data::Data],
+    cmd_overrides: &deploy::CmdOverrides,
+) -> bool {
+    data.iter().any(|deploy| {
+        deploy.nodes.values().any(|node| {
+            node.node_settings.profiles.values().any(|profile| {
+                if let Some(groups) = &cmd_overrides.groups {
+                    let selected = profile
+                        .generic_settings
+                        .groups
+                        .iter()
+                        .chain(node.generic_settings.groups.iter())
+                        .chain(deploy.generic_settings.groups.iter())
+                        .any(|g| groups.contains(g));
+                    if !selected {
+                        return false;
+                    }
+                }
+                cmd_overrides
+                    .remote_eval
+                    .or(profile.generic_settings.remote_eval)
+                    .or(node.generic_settings.remote_eval)
+                    .or(deploy.generic_settings.remote_eval)
+                    == Some(true)
+            })
+        })
+    })
 }
 
 pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
@@ -1051,24 +1270,6 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
             .collect::<Result<Vec<DeployFlake>, ParseFlakeError>>()?
     };
 
-    let cmd_overrides = deploy::CmdOverrides {
-        ssh_user: opts.ssh_user,
-        profile_user: opts.profile_user,
-        ssh_opts: opts.ssh_opts,
-        groups: opts.groups,
-        fast_connection: opts.fast_connection,
-        auto_rollback: opts.auto_rollback,
-        hostname: opts.hostname,
-        magic_rollback: opts.magic_rollback,
-        temp_path: opts.temp_path,
-        confirm_timeout: opts.confirm_timeout,
-        activation_timeout: opts.activation_timeout,
-        dry_activate: opts.dry_activate,
-        remote_build: opts.remote_build,
-        sudo: opts.sudo,
-        interactive_sudo: opts.interactive_sudo,
-    };
-
     let supports_flakes = test_flake_support().await.map_err(RunError::FlakeTest)?;
     let do_not_want_flakes = opts.file.is_some();
 
@@ -1084,7 +1285,38 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
 
     let using_flakes = supports_flakes && !do_not_want_flakes;
 
+    validate_cli_forced_remote_eval(&opts, &deploy_flakes, using_flakes)?;
+
+    let cmd_overrides = deploy::CmdOverrides {
+        ssh_user: opts.ssh_user,
+        profile_user: opts.profile_user,
+        ssh_opts: opts.ssh_opts,
+        groups: opts.groups,
+        fast_connection: opts.fast_connection,
+        auto_rollback: opts.auto_rollback,
+        hostname: opts.hostname,
+        magic_rollback: opts.magic_rollback,
+        temp_path: opts.temp_path,
+        confirm_timeout: opts.confirm_timeout,
+        activation_timeout: opts.activation_timeout,
+        dry_activate: opts.dry_activate,
+        remote_build: opts.remote_build,
+        remote_eval: opts.remote_eval,
+        sudo: opts.sudo,
+        interactive_sudo: opts.interactive_sudo,
+    };
+
+    let data = get_deployment_data(
+        using_flakes,
+        &deploy_flakes,
+        opts.remote_eval,
+        &opts.extra_build_args,
+    )
+    .await?;
     if !opts.skip_checks {
+        if deployment_requires_skip_checks(&data, &cmd_overrides) {
+            return Err(RunError::RemoteEvalRequiresSkipChecks);
+        }
         let mut set = std::collections::HashSet::new();
         deploy_flakes.iter().for_each(|item| {
             set.insert(item.repo);
@@ -1095,7 +1327,6 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         }
     }
     let result_path = opts.result_path.as_deref();
-    let data = get_deployment_data(using_flakes, &deploy_flakes, &opts.extra_build_args).await?;
     run_deploy(
         deploy_flakes,
         data,
@@ -1120,4 +1351,194 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod remote_eval_tests {
+    use super::*;
+
+    #[test]
+    fn cli_remote_eval_has_three_states() {
+        for (args, expected) in [
+            (&["deploy", ".#node"][..], None),
+            (&["deploy", "--remote-eval", ".#node"][..], Some(true)),
+            (
+                &["deploy", "--remote-eval=false", ".#node"][..],
+                Some(false),
+            ),
+        ] {
+            let opts = Opts::try_parse_from(args).unwrap();
+            assert_eq!(opts.remote_eval, expected);
+            assert_eq!(opts.target.as_deref(), Some(".#node"));
+        }
+    }
+
+    #[test]
+    fn nix_strings_escape_interpolation_and_quotes() {
+        assert_eq!(nix_string(r#"a."${x}\b"#), r#""a.\"\${x}\\b""#);
+    }
+
+    const PINNED: &str = "github:example/deploy/0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn remote_eval_selectors_allow_dots_but_reject_dot_segments() {
+        for valid in ["example.com", "node-1", "my_profile", "a.b_c-d", "system"] {
+            assert!(remote_eval_selector_is_valid(valid), "{}", valid);
+        }
+        for invalid in ["", ".", "..", "a/b", "a b", "a#b", "a:b", "$(x)", r#"a"b"#] {
+            assert!(!remote_eval_selector_is_valid(invalid), "{}", invalid);
+        }
+    }
+
+    fn opts_from(args: &[&str]) -> Opts {
+        Opts::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn cli_forced_remote_eval_is_prevalidated() {
+        // Pinned flake with a dotted (FQDN) node passes.
+        let dotted_target = format!("{PINNED}#\"example.com\".system");
+        let opts = opts_from(&["deploy", "--remote-eval", &dotted_target]);
+        let flakes = [deploy::parse_flake(&dotted_target).unwrap()];
+        assert!(validate_cli_forced_remote_eval(&opts, &flakes, true).is_ok());
+        let pinned_node_target = format!("{PINNED}#node");
+        let pinned_node_flakes = [deploy::parse_flake(&pinned_node_target).unwrap()];
+
+        // Not CLI-forced: an unpinned flake is left for per-profile checks.
+        let opts = opts_from(&["deploy", ".#node"]);
+        let flakes = [deploy::parse_flake(".#node").unwrap()];
+        assert!(validate_cli_forced_remote_eval(&opts, &flakes, true).is_ok());
+
+        // Unpinned repo, and `--file` (using_flakes == false), are rejected.
+        let opts = opts_from(&["deploy", "--remote-eval", ".#node"]);
+        let flakes = [deploy::parse_flake(".#node").unwrap()];
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &flakes, true),
+            Err(RunDeployError::UnpinnedRemoteEval)
+        ));
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &pinned_node_flakes, false),
+            Err(RunDeployError::UnpinnedRemoteEval)
+        ));
+
+        // Uppercase hex is a ref, not a rev, for Nix's github: fetcher.
+        let opts = opts_from(&[
+            "deploy",
+            "--remote-eval",
+            "github:example/deploy/0123456789ABCDEF0123456789ABCDEF01234567#node",
+        ]);
+        let flakes = [deploy::parse_flake(
+            "github:example/deploy/0123456789ABCDEF0123456789ABCDEF01234567#node",
+        )
+        .unwrap()];
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &flakes, true),
+            Err(RunDeployError::UnpinnedRemoteEval)
+        ));
+
+        // Extra args after `--` and result links are rejected.
+        let opts = opts_from(&[
+            "deploy",
+            "--remote-eval",
+            &format!("{PINNED}#node"),
+            "--",
+            "--impure",
+        ]);
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &pinned_node_flakes, true),
+            Err(RunDeployError::RemoteEvalExtraArgs)
+        ));
+        let opts = opts_from(&[
+            "deploy",
+            "--remote-eval",
+            "--keep-result",
+            &format!("{PINNED}#node"),
+        ]);
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &pinned_node_flakes, true),
+            Err(RunDeployError::RemoteEvalResultLink)
+        ));
+        let opts = opts_from(&[
+            "deploy",
+            "--remote-eval",
+            "--result-path",
+            "./r",
+            &format!("{PINNED}#node"),
+        ]);
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &pinned_node_flakes, true),
+            Err(RunDeployError::RemoteEvalResultLink)
+        ));
+
+        // A selector supplied in the target fragment is rejected if invalid.
+        let opts = opts_from(&["deploy", "--remote-eval", &format!("{PINNED}#node")]);
+        let bad = deploy::DeployFlake {
+            repo: PINNED,
+            node: Some("a/b".to_string()),
+            profile: None,
+        };
+        assert!(matches!(
+            validate_cli_forced_remote_eval(&opts, &[bad], true),
+            Err(RunDeployError::RemoteEvalSelector)
+        ));
+    }
+
+    fn cmd_overrides(groups: Option<Vec<String>>) -> deploy::CmdOverrides {
+        deploy::CmdOverrides {
+            ssh_user: None,
+            profile_user: None,
+            ssh_opts: None,
+            groups,
+            fast_connection: None,
+            auto_rollback: None,
+            hostname: None,
+            magic_rollback: None,
+            temp_path: None,
+            confirm_timeout: None,
+            activation_timeout: None,
+            sudo: None,
+            interactive_sudo: None,
+            dry_activate: false,
+            remote_build: false,
+            remote_eval: None,
+        }
+    }
+
+    #[test]
+    fn skip_checks_gate_honours_groups_filter() {
+        let data: Vec<deploy::data::Data> = vec![serde_json::from_value(serde_json::json!({
+            "nodes": {
+                "node": {
+                    "hostname": "target",
+                    "profiles": {
+                        "local": { "remoteEval": false, "groups": ["local"] },
+                        "remote": {}
+                    }
+                }
+            }
+        }))
+        .unwrap()];
+        // Node-level remoteEval applies to the ungrouped `remote` profile.
+        let mut data = data;
+        data[0]
+            .nodes
+            .get_mut("node")
+            .unwrap()
+            .generic_settings
+            .remote_eval = Some(true);
+
+        // No group filter: the remote profile blocks checks.
+        assert!(deployment_requires_skip_checks(&data, &cmd_overrides(None)));
+        // Filtering to the local group only: the remote profile is skipped.
+        assert!(!deployment_requires_skip_checks(
+            &data,
+            &cmd_overrides(Some(vec!["local".to_string()]))
+        ));
+        // Filtering to a group nothing selected by deployment_requires_skip_checks has in common is also filtered,
+        // and selecting the (ungrouped) remote profile via a non-matching group does not resurrect it.
+        assert!(!deployment_requires_skip_checks(
+            &data,
+            &cmd_overrides(Some(vec!["other".to_string()]))
+        ));
+    }
 }
