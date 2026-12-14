@@ -200,10 +200,10 @@ This is a set of options that can be put in any of the above definitions, with t
 ```nix
 {
   # This is the user that deploy-rs will use when connecting.
-  # This will default to your own username if not specified anywhere
+  # If not specified anywhere, SSH decides: the `User` in your SSH config, or your own username
   sshUser = "admin";
 
-  # This is the user that the profile will be deployed to (will use sudo if not the same as above).
+  # This is the user that the profile will be deployed to (will use sudo if not the user SSH logs in as).
   # If `sshUser` is specified, this will be the default (though it will _not_ default to your own username)
   user = "root";
 
