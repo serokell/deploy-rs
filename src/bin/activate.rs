@@ -462,8 +462,8 @@ mod tests {
             .await
             .expect("remove canary file");
 
-        match done.recv().await {
-            Some(Ok(WaitEvent::Confirmed)) => {}
+        match timeout(Duration::from_secs(30), done.recv()).await {
+            Ok(Some(Ok(WaitEvent::Confirmed))) => {}
             other => panic!("expected confirmation, got {:?}", other),
         }
         fs::remove_dir(&temp_path)
