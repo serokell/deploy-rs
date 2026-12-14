@@ -490,7 +490,7 @@ pub async fn build_profile_remotely(
         None => format!("ssh-ng://{}", hostname),
     };
 
-    let ssh_opts_str = data.deploy_data.merged_settings.ssh_opts.join(" ");
+    let ssh_opts_str = join_ssh_opts(&data.deploy_data.merged_settings.ssh_opts);
 
     // copy the derivation to remote host so it can be built there
     let copy_command_status = {
@@ -772,16 +772,14 @@ fn parse_build_out_path(stdout: &[u8]) -> Result<String, PushProfileError> {
     Ok(trimmed.to_string())
 }
 
+/// Joins ssh options into the `NIX_SSHOPTS` string. Nix before 2.26 splits
+/// it on whitespace and keeps any quotes, so quoting here would break ssh.
+fn join_ssh_opts(ssh_opts: &[String]) -> String {
+    ssh_opts.join(" ")
+}
+
 pub async fn push_profile(data: &PushProfileData, closure: &str) -> Result<(), PushProfileError> {
-    let ssh_opts_str = data
-        .deploy_data
-        .merged_settings
-        .ssh_opts
-        // This should provide some extra safety, but it also breaks for some reason, oh well
-        // .iter()
-        // .map(|x| format!("'{}'", x))
-        // .collect::<Vec<String>>()
-        .join(" ");
+    let ssh_opts_str = join_ssh_opts(&data.deploy_data.merged_settings.ssh_opts);
 
     // remote building guarantees that the resulting derivation is stored on the target system
     // no need to copy after building
@@ -889,5 +887,11 @@ mod test {
         let stdout = b"/nix/store/a\n/nix/store/b\n";
         let err = parse_build_out_path(stdout).expect_err("multiline stdout must error");
         assert!(matches!(err, PushProfileError::BuildStdoutMultiline(_)));
+    }
+
+    #[test]
+    fn join_ssh_opts_does_not_quote() {
+        let ssh_opts = vec!["-o".to_string(), "StrictHostKeyChecking=no".to_string()];
+        assert_eq!(join_ssh_opts(&ssh_opts), "-o StrictHostKeyChecking=no");
     }
 }
