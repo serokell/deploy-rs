@@ -46,6 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `confirmTimeout`, even when `deploy` had confirmed it. `/tmp` is a symlink to
   `/private/tmp` there, and the confirmation was never noticed under the
   symlinked path. (#404)
+- `--ssh-opts` is now split like a shell command line, so a quoted value such
+  as `-o ProxyCommand="ssh -W %h:%p jump"` stays one argument. (#130, #347)
 
 ## [1.0.0] - 2026-10-19
 

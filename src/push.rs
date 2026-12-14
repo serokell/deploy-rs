@@ -772,10 +772,10 @@ fn parse_build_out_path(stdout: &[u8]) -> Result<String, PushProfileError> {
     Ok(trimmed.to_string())
 }
 
-/// Joins ssh options into the `NIX_SSHOPTS` string, quoting any option
-/// that contains a space so it isn't split apart on Nix's end.
+/// Joins ssh options into the `NIX_SSHOPTS` string. Nix before 2.26 splits
+/// it on whitespace and keeps any quotes, so quoting here would break ssh.
 fn join_ssh_opts(ssh_opts: &[String]) -> String {
-    shlex::try_join(ssh_opts.iter().map(String::as_str)).unwrap_or(ssh_opts.join(" "))
+    ssh_opts.join(" ")
 }
 
 pub async fn push_profile(data: &PushProfileData, closure: &str) -> Result<(), PushProfileError> {
@@ -890,17 +890,8 @@ mod test {
     }
 
     #[test]
-    fn join_ssh_opts_round_trips_option_containing_a_space() {
-        // Regression test for #343.
-        let ssh_opts = vec!["-o".to_string(), "ProxyCommand=foo bar".to_string()];
-        let joined = join_ssh_opts(&ssh_opts);
-        assert_eq!(shlex::split(&joined).unwrap(), ssh_opts);
-    }
-
-    #[test]
-    fn join_ssh_opts_round_trips_plain_options() {
+    fn join_ssh_opts_does_not_quote() {
         let ssh_opts = vec!["-o".to_string(), "StrictHostKeyChecking=no".to_string()];
-        let joined = join_ssh_opts(&ssh_opts);
-        assert_eq!(shlex::split(&joined).unwrap(), ssh_opts);
+        assert_eq!(join_ssh_opts(&ssh_opts), "-o StrictHostKeyChecking=no");
     }
 }

@@ -57,7 +57,7 @@ mod sentinel_path_tests {
 /// apart on its own spaces. Falls back to a plain space split if the
 /// string isn't validly quoted.
 fn parse_ssh_opts(ssh_opts: &str) -> Vec<String> {
-    shlex::split(ssh_opts).unwrap_or(ssh_opts.split(' ').map(|x| x.to_owned()).collect())
+    shlex::split(ssh_opts).unwrap_or_else(|| ssh_opts.split(' ').map(|x| x.to_owned()).collect())
 }
 
 const fn level_emoji(level: log::Level) -> &'static str {
