@@ -59,8 +59,8 @@ pub struct Opts {
     /// pipe deploy into nix-output-monitor or capture clean CI logs.
     #[arg(long)]
     no_progress: bool,
-    /// Disable prefixing lines coming from the remote server with a marker
-    /// (📠, or `[remote]` with --no-emoji).
+    /// Disable prefixing lines coming from the remote server with a marker and
+    /// the node name (`📠 <node> │`, or `[remote] <node> |` with --no-emoji).
     /// Use this if a script or another tool parses deploy's output and the
     /// prefix would interfere with it.
     #[arg(long)]

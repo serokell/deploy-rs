@@ -32,6 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   activation needs `sudo`. (#208, #383)
 - `DeployDefs::ssh_user` is now an `Option<String>`. It is `None` when `sshUser`
   is not set. (#383)
+- Forwarded remote output now names the node it comes from: `📠 <node> │ <line>`,
+  or `[remote] <node> | <line>` with `--no-emoji`. Scripts that parse deploy's
+  output should pass `--no-demarcate-output`. (#420)
 
 ### Fixed
 
