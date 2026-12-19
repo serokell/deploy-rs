@@ -470,17 +470,20 @@ pub enum DeployProfileError {
     InvalidDeployDataDefs(#[from] DeployDataDefsError),
 }
 
+fn remote_output_prefix(node_name: &str, no_emoji: bool) -> String {
+    if no_emoji {
+        format!("[remote] {node_name} | ")
+    } else {
+        format!("📠 {node_name} │ ")
+    }
+}
+
 async fn forward_reader<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
     mut reader: R,
     mut writer: W,
-    no_emoji: bool,
+    prefix: &[u8],
 ) -> std::io::Result<()> {
     const BUF_SIZE: usize = 65536;
-    let prefix: &[u8] = if no_emoji {
-        b"[remote]"
-    } else {
-        "📠".as_bytes()
-    };
     let mut buf = [0u8; BUF_SIZE];
 
     // We could instead use None, but having '\n' here is simpler and has the same effect.
@@ -496,7 +499,6 @@ async fn forward_reader<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrit
         buf[..num_bytes_read].iter().for_each(|current_byte| {
             if previous_byte == b'\n' {
                 out.extend_from_slice(prefix);
-                out.push(b' ');
             }
             out.push(*current_byte);
             previous_byte = *current_byte;
@@ -521,6 +523,7 @@ fn warn_stdstream_task_err(stream_name: &str, stdstream_task_result: Result<(), 
 async fn read_remote_process_child(
     mut process_child: tokio::process::Child,
     demarcate: bool,
+    node_name: &str,
     no_emoji: bool,
 ) -> Result<std::process::ExitStatus, std::io::Error> {
     if !demarcate {
@@ -530,8 +533,9 @@ async fn read_remote_process_child(
     let stdout = process_child.stdout.take().expect("stdout piped");
     let stderr = process_child.stderr.take().expect("stderr piped");
 
-    let stdout_task = forward_reader(stdout, tokio::io::stdout(), no_emoji);
-    let stderr_task = forward_reader(stderr, tokio::io::stderr(), no_emoji);
+    let prefix = remote_output_prefix(node_name, no_emoji);
+    let stdout_task = forward_reader(stdout, tokio::io::stdout(), prefix.as_bytes());
+    let stderr_task = forward_reader(stderr, tokio::io::stderr(), prefix.as_bytes());
 
     let (result, stdout_task_result, stderr_task_result) =
         tokio::join!(process_child.wait(), stdout_task, stderr_task);
@@ -667,8 +671,13 @@ pub async fn deploy_profile_with_options(
                 })?;
         }
 
-        let ssh_activate_result =
-            read_remote_process_child(ssh_activate_child, demarcate_output, no_emoji).await;
+        let ssh_activate_result = read_remote_process_child(
+            ssh_activate_child,
+            demarcate_output,
+            &deploy_data.node_name,
+            no_emoji,
+        )
+        .await;
 
         match ssh_activate_result {
             Err(err) => {
@@ -754,9 +763,15 @@ pub async fn deploy_profile_with_options(
         let (send_activate, recv_activate) = tokio::sync::oneshot::channel();
         let (send_activated, recv_activated) = tokio::sync::oneshot::channel();
 
+        let node_name = deploy_data.node_name.clone();
         let thread = tokio::spawn(async move {
-            let ssh_activate_result =
-                read_remote_process_child(ssh_activate_child, demarcate_output, no_emoji).await;
+            let ssh_activate_result = read_remote_process_child(
+                ssh_activate_child,
+                demarcate_output,
+                &node_name,
+                no_emoji,
+            )
+            .await;
 
             let maybe_err = match ssh_activate_result {
                 Err(err) => Some(DeployProfileError::SSHActivate(
@@ -802,7 +817,7 @@ pub async fn deploy_profile_with_options(
         }
 
         tokio::select! {
-            x = read_remote_process_child(ssh_wait_child, demarcate_output, no_emoji) => {
+            x = read_remote_process_child(ssh_wait_child, demarcate_output, &deploy_data.node_name, no_emoji) => {
                 debug!("Wait command ended");
                 let status = x.map_err(|err| DeployProfileError::SSHWait(command::CommandError::RunError(err)))?;
                 match status.code() {
@@ -943,8 +958,13 @@ pub async fn revoke_with_options(
             .map_err(|err| RevokeProfileError::SSHRevoke(command::CommandError::RunError(err)))?;
     }
 
-    let ssh_revoke_result =
-        read_remote_process_child(ssh_revoke_child, demarcate_output, no_emoji).await;
+    let ssh_revoke_result = read_remote_process_child(
+        ssh_revoke_child,
+        demarcate_output,
+        &deploy_data.node_name,
+        no_emoji,
+    )
+    .await;
     match ssh_revoke_result {
         Err(x) => Err(RevokeProfileError::SSHRevoke(
             command::CommandError::RunError(x),
@@ -968,44 +988,78 @@ mod tests {
     #[tokio::test]
     async fn test_forward_reader_prefixes_each_line() {
         let mut out = Vec::new();
-        forward_reader(&b"hello\nworld\n"[..], &mut out, false)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "📠 hello\n📠 world\n");
+        forward_reader(
+            &b"hello\nworld\n"[..],
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "📠 node │ hello\n📠 node │ world\n"
+        );
     }
 
     #[tokio::test]
     async fn test_forward_reader_prefixes_last_line_without_trailing_newline() {
         let mut out = Vec::new();
-        forward_reader(&b"hello\nworld"[..], &mut out, false)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "📠 hello\n📠 world");
+        forward_reader(
+            &b"hello\nworld"[..],
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "📠 node │ hello\n📠 node │ world"
+        );
     }
 
     #[tokio::test]
     async fn test_forward_reader_empty_input() {
         let mut out = Vec::new();
-        forward_reader(&b""[..], &mut out, false).await.unwrap();
+        forward_reader(
+            &b""[..],
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
         assert!(out.is_empty());
     }
 
     #[tokio::test]
     async fn test_forward_reader_prefixes_blank_lines_between_content() {
         let mut out = Vec::new();
-        forward_reader(&b"a\n\n\nb\n"[..], &mut out, false)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "📠 a\n📠 \n📠 \n📠 b\n");
+        forward_reader(
+            &b"a\n\n\nb\n"[..],
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "📠 node │ a\n📠 node │ \n📠 node │ \n📠 node │ b\n"
+        );
     }
 
     #[tokio::test]
     async fn test_forward_reader_prefixes_leading_newline() {
         let mut out = Vec::new();
-        forward_reader(&b"\nfoo\n"[..], &mut out, false)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "📠 \n📠 foo\n");
+        forward_reader(
+            &b"\nfoo\n"[..],
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "📠 node │ \n📠 node │ foo\n"
+        );
     }
 
     #[tokio::test]
@@ -1019,24 +1073,34 @@ mod tests {
         });
 
         let mut out = Vec::new();
-        forward_reader(reader, &mut out, false).await.unwrap();
+        forward_reader(
+            reader,
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
         write_task.await.unwrap();
 
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("📠 {}", expected_body)
+            format!("📠 node │ {}", expected_body)
         );
     }
 
     #[tokio::test]
     async fn test_forward_reader_no_emoji_prefixes_each_line() {
         let mut out = Vec::new();
-        forward_reader(&b"hello\n\nworld"[..], &mut out, true)
-            .await
-            .unwrap();
+        forward_reader(
+            &b"hello\n\nworld"[..],
+            &mut out,
+            remote_output_prefix("node", true).as_bytes(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "[remote] hello\n[remote] \n[remote] world"
+            "[remote] node | hello\n[remote] node | \n[remote] node | world"
         );
     }
 
@@ -1049,12 +1113,18 @@ mod tests {
         });
 
         let mut out = Vec::new();
-        forward_reader(reader, &mut out, true).await.unwrap();
+        forward_reader(
+            reader,
+            &mut out,
+            remote_output_prefix("node", true).as_bytes(),
+        )
+        .await
+        .unwrap();
         write_task.await.unwrap();
 
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "[remote] abc\n[remote] def\n"
+            "[remote] node | abc\n[remote] node | def\n"
         );
     }
 
@@ -1068,10 +1138,19 @@ mod tests {
         });
 
         let mut out = Vec::new();
-        forward_reader(reader, &mut out, false).await.unwrap();
+        forward_reader(
+            reader,
+            &mut out,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await
+        .unwrap();
         write_task.await.unwrap();
 
-        assert_eq!(String::from_utf8(out).unwrap(), "📠 abc\n📠 def\n");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "📠 node │ abc\n📠 node │ def\n"
+        );
     }
 
     struct AlwaysFailWriter;
@@ -1113,7 +1192,12 @@ mod tests {
             writer.write_all(&input).await.unwrap();
         });
 
-        let result = forward_reader(reader, AlwaysFailWriter, false).await;
+        let result = forward_reader(
+            reader,
+            AlwaysFailWriter,
+            remote_output_prefix("node", false).as_bytes(),
+        )
+        .await;
         assert!(result.is_err(), "the write error must still be reported");
 
         // If forward_reader stopped draining after the first write failure,

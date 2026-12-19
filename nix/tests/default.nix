@@ -210,10 +210,10 @@ in {
     deploySteps = ''
       deploy_output = client.succeed("deploy -s .#prefix-demarcation -- --offline 2>&1")
 
-      assert "📠 PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
-      assert "📠 PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "📠 prefix-demarcation │ PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "📠 prefix-demarcation │ PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
       assert "Deployment confirmed." in deploy_output, deploy_output
-      assert "📠 Deployment confirmed." not in deploy_output, deploy_output
+      assert "📠 prefix-demarcation │ Deployment confirmed." not in deploy_output, deploy_output
     '';
   };
   # e2e test for #261's revoke() fix. A later profile fails during a
@@ -230,12 +230,12 @@ in {
       # failure's own remote output must still be demarcated correctly.
       deploy_output = client.fail("deploy -s .#revoke-demarcation -- --offline 2>&1")
 
-      assert "📠 PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
-      assert "📠 PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
-      assert "📠 ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
+      assert "📠 revoke-demarcation │ PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "📠 revoke-demarcation │ PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "📠 revoke-demarcation │ ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
       assert "Revoking previous deploys" in deploy_output, deploy_output
-      assert "📠 Revoking previous deploys" not in deploy_output, deploy_output
-      assert "📠 error: no profile version older than the current" in deploy_output, deploy_output
+      assert "📠 revoke-demarcation │ Revoking previous deploys" not in deploy_output, deploy_output
+      assert "📠 revoke-demarcation │ error: no profile version older than the current" in deploy_output, deploy_output
     '';
   };
   # e2e test for --no-demarcate-output: the prefix must disappear entirely,
@@ -264,9 +264,9 @@ in {
     deploySteps = ''
       deploy_output = client.succeed("deploy --no-emoji -s .#prefix-demarcation -- --offline 2>&1")
 
-      assert "[remote] PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
-      assert "[remote] PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
-      assert "[remote] [activate] [" in deploy_output, deploy_output
+      assert "[remote] prefix-demarcation | PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "[remote] prefix-demarcation | PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "[remote] prefix-demarcation | [activate] [" in deploy_output, deploy_output
       assert "[deploy] [" in deploy_output, deploy_output
       assert "Deployment confirmed." in deploy_output, deploy_output
       for emoji in ["📠", "🚀", "⭐", "👀", "↩️", "ℹ️", "⚠️", "❌", "✅"]:
@@ -281,9 +281,9 @@ in {
     deploySteps = ''
       deploy_output = client.fail("deploy --no-emoji -s .#revoke-demarcation -- --offline 2>&1")
 
-      assert "[remote] ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
+      assert "[remote] revoke-demarcation | ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
       assert "Revoking previous deploys" in deploy_output, deploy_output
-      assert "[remote] [revoke] [" in deploy_output, deploy_output
+      assert "[remote] revoke-demarcation | [revoke] [" in deploy_output, deploy_output
       for emoji in ["📠", "🚀", "⭐", "👀", "↩️", "ℹ️", "⚠️", "❌", "✅"]:
           assert emoji not in deploy_output, deploy_output
     '';
