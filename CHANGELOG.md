@@ -48,6 +48,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   symlinked path. (#404)
 - `--ssh-opts` is now split like a shell command line, so a quoted value such
   as `-o ProxyCommand="ssh -W %h:%p jump"` stays one argument. (#130, #347)
+- `deploy` now accepts a quoted node name without a profile, such as
+  `.#"example.com"`, and a node name that is a number, such as `.#42`. Both
+  failed with "Unrecognized node or token encountered". (#421)
 
 ## [1.0.0] - 2026-10-19
 
