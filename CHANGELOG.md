@@ -32,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   activation needs `sudo`. (#208, #383)
 - `DeployDefs::ssh_user` is now an `Option<String>`. It is `None` when `sshUser`
   is not set. (#383)
+- `deploy` now copies profiles to the target over `ssh-ng://` instead of
+  `ssh://`, which Lix will remove in 2.97. This runs `nix-daemon` on the target
+  instead of `nix-store`, so the SSH user needs `nix-daemon` in its `PATH`. No
+  running daemon service is required. (#419)
 
 ### Fixed
 
@@ -48,6 +52,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   symlinked path. (#404)
 - `--ssh-opts` is now split like a shell command line, so a quoted value such
   as `-o ProxyCommand="ssh -W %h:%p jump"` stays one argument. (#130, #347)
+- `--checksigs` now works when the SSH user is trusted by the target. It was
+  ignored before, so deployments that pass it with unsigned paths will now
+  fail. (#419)
 
 ## [1.0.0] - 2026-10-19
 
