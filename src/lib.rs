@@ -395,6 +395,18 @@ pub enum ParseFlakeError {
     Unrecognized,
 }
 
+/// The text between the quotes of a string node
+fn string_content(string: &rnix::SyntaxNode) -> Result<String, ParseFlakeError> {
+    Ok(string
+        .children_with_tokens()
+        .nth(1)
+        .ok_or(ParseFlakeError::Unrecognized)?
+        .into_token()
+        .ok_or(ParseFlakeError::Unrecognized)?
+        .text()
+        .to_string())
+}
+
 fn parse_fragment(fragment: &str) -> Result<(Option<String>, Option<String>), ParseFlakeError> {
     let mut node: Option<String> = None;
     let mut profile: Option<String> = None;
@@ -405,6 +417,11 @@ fn parse_fragment(fragment: &str) -> Result<(Option<String>, Option<String>), Pa
         Some(x) => x,
         None => return Ok((None, None)),
     };
+
+    // A quoted node name without a profile, e.g. `"example.com"`
+    if first_child.kind() == NODE_STRING {
+        return Ok((Some(string_content(&first_child)?), None));
+    }
 
     let mut node_over = false;
 
@@ -424,28 +441,16 @@ fn parse_fragment(fragment: &str) -> Result<(Option<String>, Option<String>), Pa
                     .text()
                     .to_string(),
             ),
-            (TOKEN_IDENT, _) => Some(
+            (TOKEN_IDENT | TOKEN_INTEGER, _) => Some(
                 entry
                     .into_token()
                     .ok_or(ParseFlakeError::Unrecognized)?
                     .text()
                     .to_string(),
             ),
-            (NODE_STRING, _) => {
-                let c = entry
-                    .into_node()
-                    .ok_or(ParseFlakeError::Unrecognized)?
-                    .children_with_tokens()
-                    .nth(1)
-                    .ok_or(ParseFlakeError::Unrecognized)?;
-
-                Some(
-                    c.into_token()
-                        .ok_or(ParseFlakeError::Unrecognized)?
-                        .text()
-                        .to_string(),
-                )
-            }
+            (NODE_STRING, _) => Some(string_content(
+                &entry.into_node().ok_or(ParseFlakeError::Unrecognized)?,
+            )?),
             _ => return Err(ParseFlakeError::Unrecognized),
         };
 
@@ -515,6 +520,33 @@ fn test_parse_flake() {
             repo: "../deploy/examples/system",
             node: Some("example.com".to_string()),
             profile: Some("system".to_string()),
+        }
+    );
+
+    assert_eq!(
+        parse_flake("../deploy/examples/system#\"example.com\"").unwrap(),
+        DeployFlake {
+            repo: "../deploy/examples/system",
+            node: Some("example.com".to_string()),
+            profile: None,
+        }
+    );
+
+    assert_eq!(
+        parse_flake("../deploy/examples/system#\"42\"").unwrap(),
+        DeployFlake {
+            repo: "../deploy/examples/system",
+            node: Some("42".to_string()),
+            profile: None,
+        }
+    );
+
+    assert_eq!(
+        parse_flake("../deploy/examples/system#42").unwrap(),
+        DeployFlake {
+            repo: "../deploy/examples/system",
+            node: Some("42".to_string()),
+            profile: None,
         }
     );
 
