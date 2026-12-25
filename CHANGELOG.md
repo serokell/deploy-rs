@@ -55,6 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--checksigs` now works when the SSH user is trusted by the target. It was
   ignored before, so deployments that pass it with unsigned paths will now
   fail. (#419)
+- `deploy` now quotes the values in the commands it runs on the target, so a
+  space or quote in a path or profile name no longer breaks them. The remote
+  shell no longer expands `~` or variables in `--log-dir`, a profile name, or
+  `user`, except where `user` is part of the sudo command, which is still not
+  quoted. (#400)
 
 ## [1.0.0] - 2026-10-19
 

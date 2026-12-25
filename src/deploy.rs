@@ -37,69 +37,68 @@ fn make_ssh_addr(user: &Option<String>, hostname: &str) -> String {
     }
 }
 
-fn build_activate_command(data: &ActivateCommandData) -> String {
-    let mut self_activate_command = format!("{}/activate-rs", data.closure);
+/// Quotes `args` for the remote shell. `sudo` is shell syntax, so it stays as is.
+fn build_remote_command(sudo: &Option<String>, args: Vec<&str>) -> Result<String, std::io::Error> {
+    let command = shlex::try_join(args).map_err(std::io::Error::other)?;
+    Ok(match sudo {
+        Some(sudo_cmd) => format!("{} {}", sudo_cmd, command),
+        None => command,
+    })
+}
+
+fn build_activate_command(data: &ActivateCommandData) -> Result<String, std::io::Error> {
+    let activate_rs = format!("{}/activate-rs", data.closure);
+    let temp_path = data.temp_path.display().to_string();
+    let confirm_timeout = data.confirm_timeout.to_string();
+    let mut args = vec![activate_rs.as_str()];
 
     if data.no_emoji {
-        self_activate_command = format!("{} --no-emoji", self_activate_command);
+        args.push("--no-emoji");
     }
 
     if data.debug_logs {
-        self_activate_command = format!("{} --debug-logs", self_activate_command);
+        args.push("--debug-logs");
     }
 
     if let Some(log_dir) = data.log_dir {
-        self_activate_command = format!("{} --log-dir {}", self_activate_command, log_dir);
+        args.extend(["--log-dir", log_dir]);
     }
 
-    self_activate_command = format!(
-        "{} activate '{}' {} --temp-path '{}'",
-        self_activate_command,
-        data.closure,
-        match data.profile_info {
-            ProfileInfo::ProfilePath { profile_path } =>
-                format!("--profile-path '{}'", profile_path),
-            ProfileInfo::ProfileUserAndName {
-                profile_user,
-                profile_name,
-            } => format!(
-                "--profile-user {} --profile-name {}",
-                profile_user, profile_name
-            ),
-        },
-        data.temp_path.display()
-    );
-
-    self_activate_command = format!(
-        "{} --confirm-timeout {}",
-        self_activate_command, data.confirm_timeout
-    );
+    args.extend(["activate", data.closure]);
+    match data.profile_info {
+        ProfileInfo::ProfilePath { profile_path } => args.extend(["--profile-path", profile_path]),
+        ProfileInfo::ProfileUserAndName {
+            profile_user,
+            profile_name,
+        } => {
+            args.extend(["--profile-user", profile_user]);
+            args.extend(["--profile-name", profile_name]);
+        }
+    }
+    args.extend(["--temp-path", &temp_path]);
+    args.extend(["--confirm-timeout", &confirm_timeout]);
 
     if data.magic_rollback {
-        self_activate_command = format!("{} --magic-rollback", self_activate_command);
+        args.push("--magic-rollback");
     }
 
     if data.auto_rollback {
-        self_activate_command = format!("{} --auto-rollback", self_activate_command);
+        args.push("--auto-rollback");
     }
 
     if data.dry_activate {
-        self_activate_command = format!("{} --dry-activate", self_activate_command);
+        args.push("--dry-activate");
     }
 
     if data.boot {
-        self_activate_command = format!("{} --boot", self_activate_command);
+        args.push("--boot");
     }
 
     if data.test {
-        self_activate_command = format!("{} --test", self_activate_command);
+        args.push("--test");
     }
 
-    if let Some(sudo_cmd) = &data.sudo {
-        self_activate_command = format!("{} {}", sudo_cmd, self_activate_command);
-    }
-
-    self_activate_command
+    build_remote_command(data.sudo, args)
 }
 
 #[test]
@@ -134,8 +133,9 @@ fn test_activation_command_builder() {
             boot,
             test,
             no_emoji: false,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt activate '/nix/store/blah/etc' --profile-path '/blah/profiles/test' --temp-path '/tmp' --confirm-timeout 30 --magic-rollback --auto-rollback"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt activate /nix/store/blah/etc --profile-path /blah/profiles/test --temp-path /tmp --confirm-timeout 30 --magic-rollback --auto-rollback"
             .to_string(),
     );
 
@@ -154,8 +154,9 @@ fn test_activation_command_builder() {
             boot,
             test,
             no_emoji: true,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt activate '/nix/store/blah/etc' --profile-path '/blah/profiles/test' --temp-path '/tmp' --confirm-timeout 30 --magic-rollback --auto-rollback"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt activate /nix/store/blah/etc --profile-path /blah/profiles/test --temp-path /tmp --confirm-timeout 30 --magic-rollback --auto-rollback"
             .to_string(),
     );
 }
@@ -170,39 +171,31 @@ struct WaitCommandData<'a> {
     no_emoji: bool,
 }
 
-fn build_wait_command(data: &WaitCommandData) -> String {
-    let mut self_activate_command = format!("{}/activate-rs", data.closure);
+fn build_wait_command(data: &WaitCommandData) -> Result<String, std::io::Error> {
+    let activate_rs = format!("{}/activate-rs", data.closure);
+    let temp_path = data.temp_path.display().to_string();
+    let activation_timeout = data.activation_timeout.map(|x| x.to_string());
+    let mut args = vec![activate_rs.as_str()];
 
     if data.no_emoji {
-        self_activate_command = format!("{} --no-emoji", self_activate_command);
+        args.push("--no-emoji");
     }
 
     if data.debug_logs {
-        self_activate_command = format!("{} --debug-logs", self_activate_command);
+        args.push("--debug-logs");
     }
 
     if let Some(log_dir) = data.log_dir {
-        self_activate_command = format!("{} --log-dir {}", self_activate_command, log_dir);
+        args.extend(["--log-dir", log_dir]);
     }
 
-    self_activate_command = format!(
-        "{} wait '{}' --temp-path '{}'",
-        self_activate_command,
-        data.closure,
-        data.temp_path.display(),
-    );
-    if let Some(activation_timeout) = data.activation_timeout {
-        self_activate_command = format!(
-            "{} --activation-timeout {}",
-            self_activate_command, activation_timeout
-        );
+    args.extend(["wait", data.closure, "--temp-path", &temp_path]);
+
+    if let Some(activation_timeout) = &activation_timeout {
+        args.extend(["--activation-timeout", activation_timeout]);
     }
 
-    if let Some(sudo_cmd) = &data.sudo {
-        self_activate_command = format!("{} {}", sudo_cmd, self_activate_command);
-    }
-
-    self_activate_command
+    build_remote_command(data.sudo, args)
 }
 
 #[test]
@@ -223,8 +216,9 @@ fn test_wait_command_builder() {
             debug_logs,
             log_dir,
             no_emoji: false,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt wait '/nix/store/blah/etc' --temp-path '/tmp' --activation-timeout 600"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt wait /nix/store/blah/etc --temp-path /tmp --activation-timeout 600"
             .to_string(),
     );
 
@@ -237,8 +231,9 @@ fn test_wait_command_builder() {
             debug_logs,
             log_dir,
             no_emoji: true,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt wait '/nix/store/blah/etc' --temp-path '/tmp' --activation-timeout 600"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt wait /nix/store/blah/etc --temp-path /tmp --activation-timeout 600"
             .to_string(),
     );
 }
@@ -252,42 +247,35 @@ struct RevokeCommandData<'a> {
     no_emoji: bool,
 }
 
-fn build_revoke_command(data: &RevokeCommandData) -> String {
-    let mut self_activate_command = format!("{}/activate-rs", data.closure);
+fn build_revoke_command(data: &RevokeCommandData) -> Result<String, std::io::Error> {
+    let activate_rs = format!("{}/activate-rs", data.closure);
+    let mut args = vec![activate_rs.as_str()];
 
     if data.no_emoji {
-        self_activate_command = format!("{} --no-emoji", self_activate_command);
+        args.push("--no-emoji");
     }
 
     if data.debug_logs {
-        self_activate_command = format!("{} --debug-logs", self_activate_command);
+        args.push("--debug-logs");
     }
 
     if let Some(log_dir) = data.log_dir {
-        self_activate_command = format!("{} --log-dir {}", self_activate_command, log_dir);
+        args.extend(["--log-dir", log_dir]);
     }
 
-    self_activate_command = format!(
-        "{} revoke {}",
-        self_activate_command,
-        match &data.profile_info {
-            ProfileInfo::ProfilePath { profile_path } =>
-                format!("--profile-path '{}'", profile_path),
-            ProfileInfo::ProfileUserAndName {
-                profile_user,
-                profile_name,
-            } => format!(
-                "--profile-user {} --profile-name {}",
-                profile_user, profile_name
-            ),
+    args.push("revoke");
+    match &data.profile_info {
+        ProfileInfo::ProfilePath { profile_path } => args.extend(["--profile-path", profile_path]),
+        ProfileInfo::ProfileUserAndName {
+            profile_user,
+            profile_name,
+        } => {
+            args.extend(["--profile-user", profile_user]);
+            args.extend(["--profile-name", profile_name]);
         }
-    );
-
-    if let Some(sudo_cmd) = &data.sudo {
-        self_activate_command = format!("{} {}", sudo_cmd, self_activate_command);
     }
 
-    self_activate_command
+    build_remote_command(data.sudo, args)
 }
 
 #[test]
@@ -308,8 +296,9 @@ fn test_revoke_command_builder() {
             debug_logs,
             log_dir,
             no_emoji: false,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt revoke --profile-path '/nix/var/nix/per-user/user/profile'"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt revoke --profile-path /nix/var/nix/per-user/user/profile"
             .to_string(),
     );
 
@@ -321,8 +310,9 @@ fn test_revoke_command_builder() {
             debug_logs,
             log_dir,
             no_emoji: true,
-        }),
-        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt revoke --profile-path '/nix/var/nix/per-user/user/profile'"
+        })
+        .unwrap(),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt revoke --profile-path /nix/var/nix/per-user/user/profile"
             .to_string(),
     );
 }
@@ -382,11 +372,10 @@ pub async fn confirm_profile(
     }
 
     let lock_path = super::make_lock_path(temp_path, closure);
+    let lock_path = lock_path.display().to_string();
 
-    let mut confirm_command = format!("rm {}", lock_path.display());
-    if let Some(sudo_cmd) = &deploy_defs.sudo {
-        confirm_command = format!("{} {}", sudo_cmd, confirm_command);
-    }
+    let confirm_command = build_remote_command(&deploy_defs.sudo, vec!["rm", &lock_path])
+        .map_err(|err| ConfirmProfileError::SSHConfirm(command::CommandError::RunError(err)))?;
 
     debug!(
         "Attempting to run command to confirm deployment: {}",
@@ -614,7 +603,8 @@ pub async fn deploy_profile_with_options(
         boot,
         test,
         no_emoji,
-    });
+    })
+    .map_err(|err| DeployProfileError::SSHActivate(command::CommandError::RunError(err)))?;
 
     debug!("Constructed activation command: {}", self_activate_command);
 
@@ -707,7 +697,8 @@ pub async fn deploy_profile_with_options(
             debug_logs: deploy_data.debug_logs,
             log_dir: deploy_data.log_dir.as_deref(),
             no_emoji,
-        });
+        })
+        .map_err(|err| DeployProfileError::SSHWait(command::CommandError::RunError(err)))?;
 
         debug!("Constructed wait command: {}", self_wait_command);
 
@@ -898,7 +889,8 @@ pub async fn revoke_with_options(
         debug_logs: deploy_data.debug_logs,
         log_dir: deploy_data.log_dir.as_deref(),
         no_emoji,
-    });
+    })
+    .map_err(|err| RevokeProfileError::SSHRevoke(command::CommandError::RunError(err)))?;
 
     debug!("Constructed revoke command: {}", self_revoke_command);
 
@@ -1123,5 +1115,89 @@ mod tests {
             .await
             .expect("reader was not fully drained after the write failure")
             .unwrap();
+    }
+
+    /// Lets `sh` split `command` and returns each argument as `<arg>`.
+    fn shell_args(command: Result<String, std::io::Error>) -> String {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '<%s>' {}", command.unwrap())])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn test_remote_commands_quote_values() {
+        let [closure, temp_path, log_dir, profile_path, profile_user, profile_name] =
+            ["closure", "temp", "log", "path", "user", "name"]
+                .map(|value| format!("{value} 'a' \"b\" $(echo c)"));
+
+        let sudo = Some("sudo -S -p \"\"".to_string());
+        assert_eq!(
+            shell_args(build_remote_command(&sudo, vec!["rm", &temp_path])),
+            format!("<sudo><-S><-p><><rm><{temp_path}>")
+        );
+
+        assert_eq!(
+            shell_args(build_wait_command(&WaitCommandData {
+                sudo: &None,
+                closure: &closure,
+                temp_path: Path::new(&temp_path),
+                activation_timeout: None,
+                debug_logs: false,
+                log_dir: Some(&log_dir),
+                no_emoji: false,
+            })),
+            format!("<{closure}/activate-rs><--log-dir><{log_dir}><wait><{closure}><--temp-path><{temp_path}>")
+        );
+
+        for (profile_args, profile_info) in [
+            (
+                format!("<--profile-path><{profile_path}>"),
+                ProfileInfo::ProfilePath { profile_path },
+            ),
+            (
+                format!("<--profile-user><{profile_user}><--profile-name><{profile_name}>"),
+                ProfileInfo::ProfileUserAndName {
+                    profile_user,
+                    profile_name,
+                },
+            ),
+        ] {
+            assert_eq!(
+                shell_args(build_activate_command(&ActivateCommandData {
+                    sudo: &None,
+                    profile_info: &profile_info,
+                    closure: &closure,
+                    auto_rollback: false,
+                    temp_path: Path::new(&temp_path),
+                    confirm_timeout: 30,
+                    magic_rollback: false,
+                    debug_logs: false,
+                    log_dir: Some(&log_dir),
+                    dry_activate: true,
+                    boot: true,
+                    test: true,
+                    no_emoji: false,
+                })),
+                format!("<{closure}/activate-rs><--log-dir><{log_dir}><activate><{closure}>{profile_args}<--temp-path><{temp_path}><--confirm-timeout><30><--dry-activate><--boot><--test>")
+            );
+            assert_eq!(
+                shell_args(build_revoke_command(&RevokeCommandData {
+                    sudo: &None,
+                    closure: &closure,
+                    profile_info,
+                    debug_logs: false,
+                    log_dir: Some(&log_dir),
+                    no_emoji: false,
+                })),
+                format!("<{closure}/activate-rs><--log-dir><{log_dir}><revoke>{profile_args}")
+            );
+        }
+    }
+
+    #[test]
+    fn test_remote_command_rejects_nul() {
+        assert!(build_remote_command(&None, vec!["rm", "/tmp/a\0b"]).is_err());
     }
 }
