@@ -55,6 +55,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--checksigs` now works when the SSH user is trusted by the target. It was
   ignored before, so deployments that pass it with unsigned paths will now
   fail. (#419)
+- Fixed `--remote-build` with Lix 2.96. `nix copy --derivation` now gets the
+  plain `.drv` path instead of `<drv>^out`, which Lix 2.96 resolves to the
+  output path. (#413)
 
 ## [1.0.0] - 2026-10-19
 

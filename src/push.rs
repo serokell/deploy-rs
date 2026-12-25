@@ -501,7 +501,7 @@ pub async fn build_profile_remotely(
             .arg("--to")
             .arg(&store_address)
             .arg("--derivation")
-            .arg(derivation_name)
+            .arg(plain_drv_path(derivation_name))
             .env("NIX_SSHOPTS", ssh_opts_str.clone());
 
         if let Some(pb) = &data.deploy_data.progressbar {
@@ -752,6 +752,16 @@ async fn deriver_for_build(
     }
 }
 
+/// Removes the `^out` that `deriver_for_build` may have added. It selects what
+/// `nix build` builds, but `nix copy --derivation` only needs the `.drv` path.
+/// Lix 2.96 resolves `<drv>^out` to the output path there, which doesn't exist
+/// before the build.
+fn plain_drv_path(derivation_name: &str) -> &str {
+    derivation_name
+        .strip_suffix("^out")
+        .unwrap_or(derivation_name)
+}
+
 /// Extracts the realised `/nix/store/...` path from `nix build`'s stdout.
 ///
 /// Both `nix build --print-out-paths` and `nix-build` write one path per
@@ -887,6 +897,23 @@ mod test {
         let stdout = b"/nix/store/a\n/nix/store/b\n";
         let err = parse_build_out_path(stdout).expect_err("multiline stdout must error");
         assert!(matches!(err, PushProfileError::BuildStdoutMultiline(_)));
+    }
+
+    #[test]
+    fn plain_drv_path_removes_output_selector() {
+        assert_eq!(
+            plain_drv_path("/nix/store/abc123-example.drv^out"),
+            "/nix/store/abc123-example.drv"
+        );
+    }
+
+    #[test]
+    fn plain_drv_path_keeps_path_without_selector() {
+        // Nix before 2.15 gets the path without `^out`.
+        assert_eq!(
+            plain_drv_path("/nix/store/abc123-example.drv"),
+            "/nix/store/abc123-example.drv"
+        );
     }
 
     #[test]
